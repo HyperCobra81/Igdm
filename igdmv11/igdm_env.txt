@@ -1,0 +1,41 @@
+# SR KING Instagram Comment-to-DM v11 (Multi-User + Android App Backend) - Hostless.cloud
+# Admin-only Environment Variables. Never commit real secrets.
+
+PUBLIC_URL=https://ig.srkings.in
+
+# --- Meta App (Admin-only; app users NEVER enter these) ---
+META_APP_ID=PASTE_META_APP_ID
+META_APP_SECRET=PASTE_META_APP_SECRET
+META_LOGIN_CONFIG_ID=PASTE_NUMERIC_CONFIGURATION_ID
+
+# --- Admin Instagram Account (used for Real Follow-Gate & Auto-Activation DM) ---
+IG_OWN_USERNAME=srking5306
+IG_USER_ID=PASTE_ADMIN_IG_USER_ID
+IG_ACCESS_TOKEN=PASTE_ADMIN_IG_SYSTEM_USER_TOKEN
+WEBHOOK_VERIFY_TOKEN=srking_dm_verify_2026
+ADMIN_PIN=CHANGE_THIS_TO_A_PRIVATE_PIN
+
+# --- Meta Graph API ---
+IG_GRAPH_HOST=graph.facebook.com
+IG_GRAPH_VERSION=v27.0
+
+# --- Mobile App Force-Update (GitHub Releases) ---
+APP_MIN_VERSION_CODE=1
+APP_LATEST_VERSION_NAME=1.0.0
+APP_GITHUB_REPO=srking5306/sr-igdm-app
+APP_DEEP_LINK_SCHEME=srigdm
+
+# --- Gmail OTP Email Delivery (pick ONE: Resend, Brevo, or Gmail SMTP App Password) ---
+# Option 1: Resend (free 3,000 emails/mo)
+RESEND_API_KEY=
+# Option 2: Brevo
+BREVO_API_KEY=
+# Option 3: Gmail SMTP (requires 16-char Google App Password)
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USER=
+SMTP_PASS=
+SMTP_FROM=SR IGDM <yourgmail@gmail.com>
+
+# Mount persistent storage at /data in Hostless.
+DATA_DIR=/data
