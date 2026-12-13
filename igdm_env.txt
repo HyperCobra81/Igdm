@@ -22,7 +22,7 @@ IG_GRAPH_VERSION=v27.0
 # --- Mobile App Force-Update (GitHub Releases) ---
 APP_MIN_VERSION_CODE=1
 APP_LATEST_VERSION_NAME=1.0.0
-APP_GITHUB_REPO=srking5306/sr-igdm-app
+APP_GITHUB_REPO=srking5306/sr-dm-studio
 APP_DEEP_LINK_SCHEME=srigdm
 
 # --- Gmail OTP Email Delivery (pick ONE: Resend, Brevo, or Gmail SMTP App Password) ---

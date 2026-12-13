@@ -52,15 +52,21 @@ def _activation_info() -> dict:
     }
 
 
-def _serialize_mobile_user(u: dict) -> dict:
+def _serialize_mobile_user(u: dict, include_profile: bool = False) -> dict:
     ig_uid = u.get("ig_user_id") or ""
     stats = db.get_user_stats(int(u["id"]), ig_uid)
+    ig_profile = {}
+    if include_profile and ig_uid and u.get("ig_access_token"):
+        ig_profile = meta_api.fetch_instagram_profile(
+            ig_uid, u["ig_access_token"], u.get("ig_graph_host") or "graph.facebook.com"
+        )
     return {
         "id": int(u["id"]),
         "email": u["email"],
         "ig_connected": bool(ig_uid and u.get("ig_access_token")),
         "ig_user_id": ig_uid,
         "ig_username": u.get("ig_username") or "",
+        "ig_profile": ig_profile,
         "follow_verified": bool(u.get("follow_verified")),
         "automation_paused": bool(u.get("automation_paused")),
         "stats": stats,
@@ -245,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/mobile/me":
             u = self._require_mobile_user()
             if u:
-                self._json(200, {"ok": True, "user": _serialize_mobile_user(u)})
+                self._json(200, {"ok": True, "user": _serialize_mobile_user(u, include_profile=True)})
             return
 
         if path == "/api/mobile/ig/connect-url":

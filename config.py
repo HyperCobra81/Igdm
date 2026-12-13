@@ -50,7 +50,7 @@ ENV_DEFAULTS = {
     # Mobile app & force-update settings (Admin-only env vars)
     "APP_MIN_VERSION_CODE": os.environ.get("APP_MIN_VERSION_CODE", "1"),
     "APP_LATEST_VERSION_NAME": os.environ.get("APP_LATEST_VERSION_NAME", "1.0.0"),
-    "APP_GITHUB_REPO": os.environ.get("APP_GITHUB_REPO", ""),
+    "APP_GITHUB_REPO": os.environ.get("APP_GITHUB_REPO", "srking5306/sr-dm-studio"),
     "APP_DEEP_LINK_SCHEME": os.environ.get("APP_DEEP_LINK_SCHEME", "srigdm"),
     "ACTIVATION_DM_TEXT": os.environ.get("ACTIVATION_DM_TEXT", DEFAULT_ACTIVATION_DM_TEXT),
     "ACTIVATION_REPLY_TEXT": os.environ.get("ACTIVATION_REPLY_TEXT", DEFAULT_ACTIVATION_REPLY),

@@ -544,3 +544,70 @@ def background_maintenance_loop(stop_event: threading.Event):
                     db.add_log("system", "", "", "-", "TOKEN_REFRESH_FAILED", str(r)[:200])
         except Exception as e:
             db.add_log("system", "", "", "-", "MAINTENANCE_ERROR", repr(e)[:200])
+
+
+PROFILE_CACHE: dict[str, tuple[float, dict]] = {}
+PROFILE_LOCK = threading.Lock()
+
+
+def fetch_instagram_profile(
+    ig_user_id: str,
+    access_token: str,
+    graph_host: str = "graph.facebook.com",
+    ttl_sec: int = 300,
+) -> dict:
+    """Fetch live Instagram profile with graceful field & host fallbacks (5-min cache)."""
+    uid = (ig_user_id or "").strip()
+    if not uid or not access_token:
+        return {}
+    now = time.time()
+    with PROFILE_LOCK:
+        hit = PROFILE_CACHE.get(uid)
+        if hit and now - hit[0] < ttl_sec:
+            return dict(hit[1])
+
+    field_sets = [
+        "id,username,name,profile_picture_url,biography,followers_count,follows_count,media_count",
+        "id,username,name,profile_picture_url,followers_count,follows_count,media_count",
+        "id,username,name,profile_picture_url,followers_count,media_count",
+        "id,username,profile_picture_url,media_count",
+    ]
+    cfg_host = config.sanitize_graph_host(graph_host)
+    other_host = "graph.instagram.com" if cfg_host == "graph.facebook.com" else "graph.facebook.com"
+
+    parsed = None
+    for host in (cfg_host, other_host):
+        for fs in field_sets:
+            ok, body, _ = call_meta_api(
+                f"{uid}?fields={urllib.parse.quote(fs)}",
+                method="GET",
+                host=host,
+                retries=0,
+                access_token=access_token,
+            )
+            if ok:
+                try:
+                    parsed = json.loads(body)
+                    if isinstance(parsed, dict) and (parsed.get("id") or parsed.get("username")):
+                        break
+                except Exception:
+                    parsed = None
+        if parsed:
+            break
+
+    if not parsed:
+        return {}
+
+    prof = {
+        "id": str(parsed.get("id") or uid),
+        "username": str(parsed.get("username") or "").lstrip("@"),
+        "name": str(parsed.get("name") or ""),
+        "profile_picture_url": config.sanitize_http_url(str(parsed.get("profile_picture_url") or "")),
+        "biography": str(parsed.get("biography") or "")[:200],
+        "media_count": config.safe_int(parsed.get("media_count"), 0),
+        "followers_count": config.safe_int(parsed.get("followers_count"), 0),
+        "follows_count": config.safe_int(parsed.get("follows_count"), 0),
+    }
+    with PROFILE_LOCK:
+        PROFILE_CACHE[uid] = (now, prof)
+    return prof

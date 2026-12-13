@@ -12,7 +12,7 @@ import config
 import db
 
 
-def _build_otp_body(code: str, app_name: str = "SR IGDM") -> tuple[str, str, str]:
+def _build_otp_body(code: str, app_name: str = "SR DM Studio") -> tuple[str, str, str]:
     subject = f"{code} is your {app_name} login code"
     plain = (
         f"Your {app_name} verification code is: {code}\n\n"
@@ -63,7 +63,7 @@ def _send_via_resend(api_key: str, from_addr: str, to_email: str, subject: str, 
 
 def _send_via_brevo(api_key: str, from_addr: str, to_email: str, subject: str, html: str, plain: str) -> tuple[bool, str]:
     sender_email = from_addr
-    sender_name = "SR IGDM"
+    sender_name = "SR DM Studio"
     if "<" in from_addr and ">" in from_addr:
         parts = from_addr.split("<", 1)
         sender_name = parts[0].strip().strip('"') or "SR IGDM"
@@ -137,8 +137,10 @@ def send_otp_email(to_email: str, code: str) -> tuple[bool, str]:
         os.environ.get("SMTP_FROM", "").strip()
         or db.get_cfg("SMTP_FROM")
         or smtp_user
-        or "SR IGDM <onboarding@resend.dev>"
+        or "SR DM Studio <onboarding@resend.dev>"
     )
+    if from_addr.upper().startswith("SMTP_FROM="):
+        from_addr = from_addr.split("=", 1)[1].strip()
 
     if resend_key:
         return _send_via_resend(resend_key, from_addr, to_email, subject, html, plain)
