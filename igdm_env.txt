@@ -1,4 +1,4 @@
-# SR KING Instagram Comment-to-DM — Meta Unified Login / Hostless.cloud
+# SR KING Instagram Comment-to-DM v10 - Meta Unified Login / Hostless.cloud
 # Add these as Hostless Environment Variables. Never commit real secrets.
 
 PUBLIC_URL=https://ig.srkings.in
