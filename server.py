@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 8
+VERSION = 9
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 
@@ -45,10 +45,11 @@ ENV_DEFAULTS = {
     "WEBHOOK_VERIFY_TOKEN": os.environ.get("WEBHOOK_VERIFY_TOKEN", "srking_dm_verify_2026").strip(),
     "META_APP_SECRET": os.environ.get("META_APP_SECRET", "").strip(),
     "IG_GRAPH_HOST": os.environ.get("IG_GRAPH_HOST", "graph.facebook.com").strip().rstrip("/"),
-    "IG_GRAPH_VERSION": os.environ.get("IG_GRAPH_VERSION", "v21.0").strip(),
+    "IG_GRAPH_VERSION": os.environ.get("IG_GRAPH_VERSION", "v27.0").strip(),
     "ADMIN_PIN": os.environ.get("ADMIN_PIN", "5306").strip(),
     "IG_APP_ID": os.environ.get("IG_APP_ID", "").strip(),
     "META_APP_ID": os.environ.get("META_APP_ID", "").strip(),
+    "META_LOGIN_CONFIG_ID": os.environ.get("META_LOGIN_CONFIG_ID", "").strip(),
     "IG_APP_SECRET": os.environ.get("IG_APP_SECRET", "").strip(),
 }
 
@@ -179,6 +180,7 @@ def set_cfg(updates: dict):
         "IG_APP_SECRET",
         "IG_TOKEN_EXPIRES",
         "META_APP_ID",
+        "META_LOGIN_CONFIG_ID",
         "IG_TOKEN_KIND",
     }
     with DB_LOCK:
@@ -710,8 +712,7 @@ OAUTH_STATES: dict[str, float] = {}
 OAUTH_LOCK = threading.Lock()
 AUTH_FAILS: dict[str, list[float]] = {}
 AUTH_LOCK = threading.Lock()
-FB_SCOPES = "pages_show_list,pages_read_engagement,pages_manage_metadata,pages_messaging,instagram_basic,instagram_manage_comments,instagram_manage_messages,business_management"
-FB_VER = "v21.0"
+FB_VER = os.environ.get("IG_GRAPH_VERSION", "v27.0").strip() or "v27.0"
 
 
 def issue_oauth_state() -> str:
@@ -768,58 +769,90 @@ def derive_app_id() -> str:
 
 
 def complete_oauth(code: str, redirect_uri: str) -> tuple[bool, str]:
+    """Exchange Unified Login code and attach one shared Instagram professional account."""
     app_id = get_cfg("META_APP_ID")
     secret = get_cfg("META_APP_SECRET")
-    q = urllib.parse.urlencode({"client_id": app_id, "redirect_uri": redirect_uri, "client_secret": secret, "code": code})
-    ok, r = http_json(f"https://graph.facebook.com/{FB_VER}/oauth/access_token?" + q)
-    if not ok or not isinstance(r, dict) or not r.get("access_token"):
-        return False, f"Code exchange failed: {r}"
-    user_tok = r["access_token"]
-    ok, ll = http_json(
-        f"https://graph.facebook.com/{FB_VER}/oauth/access_token?"
-        + urllib.parse.urlencode({"grant_type": "fb_exchange_token", "client_id": app_id, "client_secret": secret, "fb_exchange_token": user_tok})
+    config_id = get_cfg("META_LOGIN_CONFIG_ID")
+    if not app_id or not secret or not config_id:
+        return False, "Unified Login setup incomplete: META_APP_ID, META_APP_SECRET and META_LOGIN_CONFIG_ID are required."
+
+    q = urllib.parse.urlencode({
+        "client_id": app_id,
+        "redirect_uri": redirect_uri,
+        "client_secret": secret,
+        "code": code,
+    })
+    ok, token_data = http_json(f"https://graph.facebook.com/{FB_VER}/oauth/access_token?" + q)
+    if not ok or not isinstance(token_data, dict) or not token_data.get("access_token"):
+        return False, f"Unified Login code exchange failed: {token_data}"
+
+    system_user_token = str(token_data["access_token"])
+    # Unified Login returns a Business Integration System User token. It is not
+    # a Facebook user token and must not be exchanged through fb_exchange_token.
+    ok, accounts = http_json(
+        f"https://graph.facebook.com/{FB_VER}/me/assigned_instagram_accounts?"
+        + urllib.parse.urlencode({"fields": "id,username", "limit": "100", "access_token": system_user_token})
     )
-    if ok and isinstance(ll, dict) and ll.get("access_token"):
-        user_tok = ll["access_token"]
-    ok, acc = http_json(
-        f"https://graph.facebook.com/{FB_VER}/me/accounts?"
-        + urllib.parse.urlencode({"fields": "id,name,access_token,instagram_business_account{id,username}", "limit": "50", "access_token": user_tok})
-    )
-    pages = [x for x in (acc.get("data") if ok and isinstance(acc, dict) else []) or [] if x.get("instagram_business_account")]
-    if not pages:
+    if not ok or not isinstance(accounts, dict):
+        return False, f"Could not list Instagram assets shared by Unified Login: {accounts}"
+
+    assigned = list(accounts.get("data") or [])
+    paging = accounts.get("paging") or {}
+    next_url = paging.get("next")
+    page_count = 0
+    while next_url and page_count < 10:
+        page_count += 1
+        page_ok, page_data = http_json(str(next_url))
+        if not page_ok or not isinstance(page_data, dict):
+            break
+        assigned.extend(page_data.get("data") or [])
+        next_url = (page_data.get("paging") or {}).get("next")
+
+    accounts_by_id = {
+        str(item.get("id")): item for item in assigned
+        if isinstance(item, dict) and item.get("id")
+    }
+    if not accounts_by_id:
         return False, (
-            "Koi Facebook Page nahi mila jisse Instagram Business/Creator account linked ho. "
-            "Instagram app > Settings > Account type and tools > Page connect karo, phir dubara try karo. "
-            f"(Meta reply: {str(acc)[:150]})"
+            "Unified Login completed, but no Instagram account was shared with this configuration. "
+            "Check that the configuration includes the correct Instagram professional account as an asset "
+            "and grants instagram_basic, instagram_manage_comments and instagram_manage_messages."
         )
-    cur = get_cfg("IG_USER_ID")
-    page = next((x for x in pages if x["instagram_business_account"].get("id") == cur), pages[0])
-    ig = page["instagram_business_account"]
+
+    current_id = get_cfg("IG_USER_ID")
+    ig = accounts_by_id.get(current_id) or next(iter(accounts_by_id.values()))
+    ig_id = str(ig.get("id") or "")
+    if not ig_id:
+        return False, "Meta returned an Instagram asset without an ID."
+
+    # Save token/account only after account discovery succeeds.
     set_cfg({
-        "IG_ACCESS_TOKEN": page["access_token"],
-        "IG_USER_ID": str(ig.get("id") or ""),
+        "IG_ACCESS_TOKEN": system_user_token,
+        "IG_USER_ID": ig_id,
         "IG_GRAPH_HOST": "graph.facebook.com",
-        "IG_TOKEN_KIND": "page",
+        "IG_TOKEN_KIND": "system_user",
         "IG_TOKEN_EXPIRES": "",
         "IG_OWN_USERNAME": str(ig.get("username") or get_cfg("IG_OWN_USERNAME")),
     })
-    sub_ok, sub = http_json(
-        f"https://graph.facebook.com/{FB_VER}/{page['id']}/subscribed_apps?"
-        + urllib.parse.urlencode({"subscribed_fields": "messages,messaging_postbacks", "access_token": page["access_token"]}),
-        b"",
-        "POST",
+
+    # Unified Login subscribes the Instagram account directly; there is no
+    # Page access token or /me/accounts lookup in this flow.
+    sub_ok, sub = call_meta_api(
+        f"{ig_id}/subscribed_apps?subscribed_fields=comments,messages",
+        {},
+        method="POST",
     )
-    others = ", ".join("@" + str(x["instagram_business_account"].get("username")) for x in pages if x is not page)
+    if not sub_ok:
+        add_log("system", "", "", "-", "CONNECTED_SUBSCRIBE_FAILED", str(sub)[:300])
+        return True, "@" + str(ig.get("username") or ig_id) + " (account connected; webhook subscription needs attention)"
+
+    others = ", ".join("@" + str(x.get("username") or x.get("id")) for x in accounts_by_id.values() if str(x.get("id")) != ig_id)
     add_log(
-        "system",
-        "",
-        "",
-        "-",
-        "CONNECTED",
-        f"@{ig.get('username')} via Page '{page.get('name')}' | DM webhook subscribe: {'ok' if sub_ok else str(sub)[:140]}"
-        + (f" | other accounts: {others}" if others else ""),
+        "system", "", "", "-", "CONNECTED",
+        f"@{ig.get('username') or ig_id} via Unified Login system-user token | IG webhook subscribe: ok"
+        + (f" | other shared accounts: {others}" if others else ""),
     )
-    return True, "@" + str(ig.get("username") or ig.get("id"))
+    return True, "@" + str(ig.get("username") or ig_id)
 
 
 def token_refresher():
@@ -952,7 +985,7 @@ PRIVACY_BODY = """
 <p>SR KING IG Automation (<code>ig.srkings.in</code>) is a self-hosted creator tool that automates Instagram Reel comment replies and Direct Messages (DMs) using the official Meta Graph API.</p>
 <h2>1. Information We Access</h2>
 <ul>
-  <li><strong>Connected Creator Account:</strong> Your Instagram Business/Creator Account ID, username, linked Facebook Page token, and Reel metadata (ID, caption, thumbnail, permalink) so you can attach auto-DM rules to specific Reels.</li>
+  <li><strong>Connected Creator Account:</strong> Your Instagram Business/Creator Account ID, username, Unified Login system-user token, and Reel metadata (ID, caption, thumbnail, permalink) so you can attach auto-DM rules to specific Reels.</li>
   <li><strong>Webhook Interaction Events:</strong> Public Reel comments matching your configured keywords and follow-verification postbacks/DM replies sent by viewers who interact with your Reels.</li>
 </ul>
 <h2>2. How We Use Information</h2>
@@ -1465,7 +1498,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="connect-banner">
           <div>
             <h3 id="connect-title">Instagram connect nahi hai</h3>
-            <div class="muted" id="connect-sub">1-click Facebook Login se connect karo — permanent Page token apne aap save ho jayega.</div>
+            <div class="muted" id="connect-sub">Meta Unified Login se connect karo — assigned Instagram account aur system-user token automatically save honge.</div>
             <div class="mono muted" id="connect-msg" style="margin-top:6px;"></div>
           </div>
           <button id="connect-btn">Connect Instagram</button>
@@ -1488,6 +1521,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div>
               <label for="s-secret">Meta App Secret (OAuth + Webhook Security)</label>
               <input id="s-secret" type="password" placeholder="Leave blank to keep current secret" />
+            </div>
+            <div>
+              <label for="s-config">Unified Login Configuration ID</label>
+              <input id="s-config" inputmode="numeric" placeholder="Numeric Configuration ID from Meta" />
             </div>
             <div>
               <label for="s-token">IG_ACCESS_TOKEN (Manual Override)</label>
@@ -1769,14 +1806,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const ok = env.token_set && env.user_id_set;
       document.getElementById('connect-title').textContent = ok ? ('Connected: @' + (env.own_username || env.user_id)) : 'Instagram connect nahi hai';
       document.getElementById('connect-sub').textContent = ok
-        ? (env.token_kind === 'page' ? 'Permanent Page token active — automation ready hai.' : 'Manual token active — permanent Page token ke liye Reconnect dabao.')
-        : '1-click Facebook Login se connect karo — token copy-paste ki zarurat nahi.';
+        ? (env.token_kind === 'system_user' ? 'Unified Login system-user token active — automation ready hai.' : (env.token_kind === 'page' ? 'Legacy Page token active.' : 'Manual token active.'))
+        : 'Meta Unified Login se connect karo — token copy-paste ki zarurat nahi.';
       document.getElementById('connect-btn').textContent = ok ? 'Reconnect Instagram' : 'Connect Instagram';
       window._redirectUri = env.redirect_uri || '';
 
       document.getElementById('kpi-acct').textContent = ok ? '@' + (env.own_username || env.user_id) : 'Not Linked';
       document.getElementById('kpi-acct').style.color = ok ? 'var(--green)' : 'var(--amber)';
-      document.getElementById('kpi-acct-sub').textContent = ok ? (env.token_kind === 'page' ? 'Permanent Page Token' : env.graph_host) : 'Connect in Setup below';
+      document.getElementById('kpi-acct-sub').textContent = ok ? (env.token_kind === 'system_user' ? 'Unified Login Token' : (env.token_kind === 'page' ? 'Legacy Page Token' : env.graph_host)) : 'Connect in Setup below';
       document.getElementById('kpi-sec').textContent = env.signature_check ? 'HMAC ON' : 'OFF';
       document.getElementById('kpi-sec').style.color = env.signature_check ? 'var(--green)' : 'var(--amber)';
       document.getElementById('kpi-db').textContent = env.persistent_db ? 'Persistent SQLite' : 'Temporary DB';
@@ -1806,6 +1843,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const baseFromRedirect = (env.redirect_uri || '').replace(/\/auth\/callback$/, '');
         renderMetaUrls(baseFromRedirect || window.location.origin);
         document.getElementById('s-appid').value = env.app_id || '';
+        document.getElementById('s-config').value = env.login_config_id || '';
         document.getElementById('s-uid').value = env.user_id || '';
         document.getElementById('s-verify').value = env.verify_token || '';
         document.getElementById('s-host').value = env.graph_host || 'graph.facebook.com';
@@ -1946,6 +1984,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (sec) payload.META_APP_SECRET = sec;
       const aid = document.getElementById('s-appid').value.trim();
       if (aid) payload.META_APP_ID = aid;
+      const configId = document.getElementById('s-config').value.trim();
+      if (configId) payload.META_LOGIN_CONFIG_ID = configId;
       const newPin = document.getElementById('s-pin').value.trim();
       if (newPin) payload.ADMIN_PIN = newPin;
       try {
@@ -2329,19 +2369,23 @@ class Handler(BaseHTTPRequestHandler):
                 return
             redirect_uri = public_base(self) + "/auth/callback"
             if not get_cfg("META_APP_SECRET"):
-                self._json(400, {"error": "META_APP_SECRET saved nahi hai — API Settings mein ek baar daalo."})
+                self._json(400, {"error": "META_APP_SECRET missing hai — API & PIN Settings mein Meta App Secret save karo."})
                 return
             app_id = get_cfg("META_APP_ID") or derive_app_id()
             if not app_id:
-                self._json(400, {"error": "Meta App ID missing hai — API Settings mein App ID daalo (App Settings > Basic > App ID)."})
+                self._json(400, {"error": "Meta App ID missing hai — App Settings > Basic se App ID save karo."})
+                return
+            config_id = get_cfg("META_LOGIN_CONFIG_ID")
+            if not config_id or not config_id.isdigit():
+                self._json(400, {"error": "META_LOGIN_CONFIG_ID missing/invalid hai — Meta API setup with Unified Login se numeric Configuration ID save karo."})
                 return
             st = issue_oauth_state()
             url = f"https://www.facebook.com/{FB_VER}/dialog/oauth?" + urllib.parse.urlencode({
                 "client_id": app_id,
+                "config_id": config_id,
                 "redirect_uri": redirect_uri,
                 "response_type": "code",
                 "state": st,
-                "scope": FB_SCOPES,
             })
             self._json(200, {"url": url, "redirect_uri": redirect_uri})
             return
@@ -2375,6 +2419,7 @@ class Handler(BaseHTTPRequestHandler):
                     "own_username": get_cfg("IG_OWN_USERNAME"),
                     "signature_check": bool(get_cfg("META_APP_SECRET") or get_cfg("IG_APP_SECRET")),
                     "app_id": get_cfg("META_APP_ID"),
+                    "login_config_id": get_cfg("META_LOGIN_CONFIG_ID"),
                     "token_kind": get_cfg("IG_TOKEN_KIND"),
                     "app_secret_set": bool(get_cfg("IG_APP_SECRET") or get_cfg("META_APP_SECRET")),
                     "redirect_uri": public_base(self) + "/auth/callback",
