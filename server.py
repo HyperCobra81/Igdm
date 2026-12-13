@@ -281,7 +281,8 @@ def call_meta_api(endpoint: str, payload: dict | None = None, method: str = "POS
             return True, body
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")
-        return False, f"HTTP {e.code}: {err_body}"
+        tag = "TOKEN_EXPIRED_OR_INVALID " if '"code":190' in err_body.replace(" ", "") else ""
+        return False, f"{tag}HTTP {e.code}: {err_body}"
     except Exception as e:
         return False, str(e)
 
@@ -415,12 +416,14 @@ def fetch_instagram_reels(limit: int = 30, group_pairs: bool = True) -> tuple[bo
         return False, f"Parse error: {e}"
 
 
-def build_follow_gate_text(rule: dict) -> str:
+def build_follow_gate_text(rule: dict, with_button: bool = True) -> str:
     custom = (rule.get("follow_prompt") or "").strip()
     if custom:
         return custom
     own = get_cfg("IG_OWN_USERNAME") or "srking5306"
-    return f"Hey! Link/Prompt unlock karne ke liye pehle @{own} ko Follow karo, phir neeche 'I'm Following' button tap karo (ya DONE reply karo)."
+    if with_button:
+        return f"Hey! Link unlock karne ke liye pehle @{own} ko Follow karo, phir neeche 'I'm Following' button tap karo (ya DONE reply karo)."
+    return f"Hey! Link unlock karne ke liye pehle @{own} ko Follow karo, phir is chat mein DONE likh ke bhejo."
 
 
 def save_pending_unlock(igsid: str, rule_id: int, username: str = ""):
@@ -439,7 +442,7 @@ def save_pending_unlock(igsid: str, rule_id: int, username: str = ""):
         conn.close()
 
 
-def handle_comment_event(comment_id: str, username: str, comment_text: str, media_id: str, dry_run: bool = False) -> dict:
+def handle_comment_event(comment_id: str, username: str, comment_text: str, media_id: str, dry_run: bool = False, from_id: str = "") -> dict:
     own_user = get_cfg("IG_OWN_USERNAME")
     uname = (username or "").strip().lower().lstrip("@")
     if uname and own_user and uname == own_user and not dry_run:
@@ -501,15 +504,15 @@ def handle_comment_event(comment_id: str, username: str, comment_text: str, medi
             # Clean fallback to text + quick_reply if button template is rejected
             dm_ok, dm_resp = send_ig_message({
                 "recipient": {"comment_id": comment_id},
-                "message": {"text": gate_text},
+                "message": {"text": build_follow_gate_text(rule, with_button=False)},
             })
         # Extract recipient_id (IGSID) returned by Meta so we can track pending unlock
         if dm_ok:
             try:
                 parsed = json.loads(dm_resp)
-                igsid = str(parsed.get("recipient_id") or "")
-                if igsid:
-                    save_pending_unlock(igsid, int(rule["id"]), username or "")
+                for sid in {str(parsed.get("recipient_id") or ""), str(from_id or "")}:
+                    if sid:
+                        save_pending_unlock(sid, int(rule["id"]), username or "")
             except Exception:
                 pass
         status = "FOLLOW_GATE_SENT" if dm_ok else "DM_ERROR"
@@ -569,8 +572,8 @@ def handle_follow_verify_event(igsid: str, rule_id: int | None = None, trigger_t
     else:
         follows, check_detail = check_user_follows_business(igsid)
 
-    # Fail-open if Meta profile API errors (follows is None) so genuine followers aren't blocked
-    if follows is True or follows is None:
+    # Fail-closed: unlock ONLY when Meta confirms the follow
+    if follows is True:
         if dry_run_follows is not None:
             status = "SIMULATED_UNLOCKED"
             add_log(uname, trigger_text or "I'm Following", rule["media_id"], rule["keyword"], status, f"Follow verified -> {rule['dm_text'][:140]}")
@@ -589,14 +592,19 @@ def handle_follow_verify_event(igsid: str, rule_id: int | None = None, trigger_t
                 )
                 conn.commit()
                 conn.close()
-        note = "Follow verified" if follows is True else f"Fail-open ({check_detail[:90]})"
+        note = "Follow verified"
         status = "DM_UNLOCKED" if ok else "DM_ERROR"
         add_log(uname, trigger_text or "I'm Following", rule["media_id"], rule["keyword"], status, f"{note} | {resp[:160]}")
         return {"status": status, "unlocked": ok, "detail": resp}
 
     # Not following yet!
     own = get_cfg("IG_OWN_USERNAME") or "srking5306"
-    retry_text = f"Abhi @{own} follow nahi hua dikh raha hai! Pehle Follow button dabao, phir neeche dobara tap karo."
+    if follows is None:
+        nf_status = "VERIFY_ERROR"
+        retry_text = f"Follow status abhi check nahi ho paya. Pehle @{own} ko follow karo, phir thodi der baad DONE likh ke bhejo."
+    else:
+        nf_status = "NOT_FOLLOWING"
+        retry_text = f"Abhi @{own} follow nahi hua dikh raha hai! Pehle Follow button dabao, phir neeche dobara tap karo."
     if dry_run_follows is not None:
         add_log(uname, trigger_text or "I'm Following", rule["media_id"], rule["keyword"], "SIMULATED_NOT_FOLLOWING", retry_text)
         return {"status": "SIMULATED_NOT_FOLLOWING", "unlocked": False, "reply": retry_text}
@@ -622,8 +630,8 @@ def handle_follow_verify_event(igsid: str, rule_id: int | None = None, trigger_t
     })
     if not ok:
         ok, resp = send_ig_message({"recipient": {"id": igsid}, "message": {"text": retry_text}})
-    add_log(uname, trigger_text or "I'm Following", rule["media_id"], rule["keyword"], "NOT_FOLLOWING", f"Asked to follow first | {resp[:150]}")
-    return {"status": "NOT_FOLLOWING", "unlocked": False, "detail": resp}
+    add_log(uname, trigger_text or "I'm Following", rule["media_id"], rule["keyword"], nf_status, f"{check_detail[:90]} | {resp[:150]}")
+    return {"status": nf_status, "unlocked": False, "detail": resp}
 
 
 def verify_meta_signature(raw_body: bytes, sig_header: str) -> bool:
@@ -641,141 +649,102 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SR KING | Per-Reel Comment-to-DM v4</title>
+  <title>SR KING | Comment-to-DM v5</title>
   <style>
     :root {
-      --bg: #0D0D0F;
-      --card: #141417;
-      --card2: #101013;
-      --border: rgba(244, 240, 232, 0.14);
-      --ink: #F4F0E8;
-      --muted: rgba(244, 240, 232, 0.68);
-      --brass: #C8A252;
-      --green: #34D399;
-      --red: #F87171;
+      --ink: #f5f3ff; --muted: rgba(245,243,255,.66); --border: rgba(255,255,255,.13);
+      --pink: #ff4fa3; --violet: #a78bfa; --orange: #fb923c; --green: #34d399; --red: #fb7185;
+      --brass: #fbbf6a; --grad: linear-gradient(120deg, #ff4fa3, #a78bfa 55%, #fb923c);
     }
-    * { box-sizing: border-box; border-radius: 0px; }
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--ink);
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      line-height: 1.5;
-      padding: 18px 14px 64px;
-    }
-    .wrap { max-width: 960px; margin: 0 auto; }
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 12px;
-      padding-bottom: 16px;
-      border-bottom: 1px solid var(--border);
-      margin-bottom: 20px;
-    }
-    h1 { margin: 0; font-size: 1.38rem; letter-spacing: 0.03em; font-weight: 700; }
-    .tag { font-family: ui-monospace, monospace; font-size: 0.76rem; color: var(--brass); letter-spacing: 0.08em; text-transform: uppercase; }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      padding: 18px;
-      margin-bottom: 16px;
-    }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
-    label { display: block; font-size: 0.75rem; font-family: ui-monospace, monospace; color: var(--brass); margin-bottom: 6px; text-transform: uppercase; }
-    input, textarea, select {
-      width: 100%;
-      background: #0B0B0D;
-      border: 1px solid var(--border);
-      color: var(--ink);
-      padding: 10px 12px;
-      font-size: 0.92rem;
-      font-family: inherit;
-    }
-    textarea { min-height: 76px; resize: vertical; }
-    button {
-      background: var(--brass);
-      color: #0D0D0F;
-      border: 1px solid var(--brass);
-      padding: 9px 16px;
-      font-weight: 700;
-      font-size: 0.85rem;
-      cursor: pointer;
-    }
-    button.outline { background: transparent; color: var(--ink); border: 1px solid var(--border); }
-    button.sm { padding: 6px 10px; font-size: 0.76rem; }
-    button.danger { background: transparent; color: var(--red); border: 1px solid rgba(248, 113, 113, 0.45); padding: 6px 10px; font-size: 0.76rem; }
-    .status-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; font-family: ui-monospace, monospace; font-size: 0.78rem; }
-    .pill { border: 1px solid var(--border); padding: 5px 9px; display: inline-block; }
-    .ok { border-color: var(--green); color: var(--green); }
-    .warn { border-color: var(--red); color: var(--red); }
-    .brass-pill { border-color: var(--brass); color: var(--brass); }
-    .pair-badge { border: 1px solid var(--brass); color: var(--brass); padding: 2px 6px; font-family: ui-monospace, monospace; font-size: 0.68rem; display: inline-block; margin-bottom: 4px; }
-    .reel-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
-      gap: 10px;
-      margin-top: 12px;
-      max-height: 390px;
-      overflow-y: auto;
-      padding-right: 4px;
-    }
-    .reel-card {
-      background: var(--card2);
-      border: 1px solid var(--border);
-      padding: 8px;
-      cursor: pointer;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .reel-card.selected { border-color: var(--brass); background: #1B1810; }
-    .reel-thumb {
-      width: 100%;
-      aspect-ratio: 9 / 12;
-      object-fit: cover;
-      background: #080809;
-      border: 1px solid var(--border);
-    }
-    .reel-cap { font-size: 0.78rem; color: var(--ink); line-height: 1.35; }
-    .reel-meta { font-family: ui-monospace, monospace; font-size: 0.7rem; color: var(--muted); word-break: break-all; }
-    .reel-link { color: var(--brass); font-size: 0.72rem; text-decoration: none; font-family: ui-monospace, monospace; }
-    .rule-item, .log-item {
-      border: 1px solid var(--border);
-      padding: 13px;
-      margin-top: 10px;
-      background: var(--card2);
-    }
-    .rule-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .kw { font-family: ui-monospace, monospace; font-size: 0.96rem; color: var(--brass); font-weight: 700; }
-    .muted { color: var(--muted); font-size: 0.84rem; }
-    .hidden { display: none; }
-    .mono { font-family: ui-monospace, monospace; font-size: 0.8rem; word-break: break-all; }
+    * { box-sizing: border-box; }
+    html { background: radial-gradient(1200px 700px at 78% -10%, #2a1346 0%, transparent 60%),
+                       radial-gradient(900px 600px at -10% 110%, #3a1230 0%, transparent 55%), #07060d; min-height: 100%; }
+    body { margin: 0; color: var(--ink); line-height: 1.5; padding: 22px 14px 80px;
+           font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    #bg3d { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none; }
+    .wrap { position: relative; z-index: 1; max-width: 980px; margin: 0 auto; perspective: 1400px; }
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+             padding: 18px 22px; margin-bottom: 22px; border-radius: 22px; border: 1px solid var(--border);
+             background: linear-gradient(145deg, rgba(255,255,255,.10), rgba(255,255,255,.03));
+             backdrop-filter: blur(20px) saturate(150%); -webkit-backdrop-filter: blur(20px) saturate(150%);
+             box-shadow: 0 30px 60px -28px rgba(0,0,0,.85), inset 0 1px 0 rgba(255,255,255,.22);
+             transform: translateZ(30px); }
+    h1 { margin: 2px 0 0; font-size: 1.55rem; font-weight: 800; letter-spacing: .01em;
+         background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .tag { font-family: ui-monospace, monospace; font-size: .74rem; color: var(--brass); letter-spacing: .12em; text-transform: uppercase; }
+    .live { display: inline-flex; align-items: center; gap: 7px; font: 700 .72rem ui-monospace, monospace; letter-spacing: .14em;
+            padding: 6px 11px; border-radius: 99px; border: 1px solid rgba(52,211,153,.5); color: var(--green); background: rgba(52,211,153,.08); }
+    .live i { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 0 rgba(52,211,153,.7); animation: ping 1.6s infinite; }
+    .live.off { color: var(--red); border-color: rgba(251,113,133,.5); background: rgba(251,113,133,.08); }
+    .live.off i { background: var(--red); animation: none; }
+    @keyframes ping { 70% { box-shadow: 0 0 0 9px rgba(52,211,153,0); } 100% { box-shadow: 0 0 0 0 rgba(52,211,153,0); } }
+    .card { position: relative; padding: 22px; margin-bottom: 20px; border-radius: 22px; border: 1px solid var(--border);
+            background: linear-gradient(150deg, rgba(255,255,255,.085), rgba(255,255,255,.025));
+            backdrop-filter: blur(18px) saturate(140%); -webkit-backdrop-filter: blur(18px) saturate(140%);
+            box-shadow: 0 26px 50px -26px rgba(0,0,0,.85), 0 2px 0 rgba(255,255,255,.04), inset 0 1px 0 rgba(255,255,255,.2);
+            animation: rise .6s cubic-bezier(.2,.8,.2,1) both; }
+    .card::before { content: ''; position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none;
+            background: linear-gradient(140deg, rgba(255,79,163,.5), transparent 35%, transparent 65%, rgba(167,139,250,.45));
+            -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
+    @keyframes rise { from { opacity: 0; transform: translateY(26px) rotateX(8deg); } to { opacity: 1; transform: none; } }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
+    label { display: block; font-size: .72rem; font-family: ui-monospace, monospace; color: var(--brass); margin-bottom: 6px; text-transform: uppercase; letter-spacing: .06em; }
+    input, textarea, select { width: 100%; color: var(--ink); font: inherit; font-size: .92rem; padding: 11px 13px; border-radius: 12px;
+            background: rgba(6,5,14,.55); border: 1px solid var(--border); outline: none; transition: border-color .2s, box-shadow .2s;
+            box-shadow: inset 0 2px 6px rgba(0,0,0,.45); }
+    input:focus, textarea:focus, select:focus { border-color: var(--violet); box-shadow: inset 0 2px 6px rgba(0,0,0,.45), 0 0 0 3px rgba(167,139,250,.25); }
+    select option { background: #120d1f; }
+    textarea { min-height: 80px; resize: vertical; }
+    button { cursor: pointer; font: 700 .86rem inherit; font-family: inherit; color: #fff; padding: 10px 18px; border-radius: 12px; border: 0;
+            background: var(--grad); box-shadow: 0 10px 22px -8px rgba(255,79,163,.7), inset 0 1px 0 rgba(255,255,255,.4), inset 0 -3px 0 rgba(0,0,0,.18);
+            transition: transform .15s, box-shadow .15s, filter .15s; }
+    button:hover { transform: translateY(-2px); filter: brightness(1.08); }
+    button:active { transform: translateY(1px); box-shadow: 0 3px 8px -4px rgba(255,79,163,.7), inset 0 2px 4px rgba(0,0,0,.25); }
+    button.outline { background: rgba(255,255,255,.06); box-shadow: inset 0 1px 0 rgba(255,255,255,.18); border: 1px solid var(--border); color: var(--ink); }
+    button.sm { padding: 6px 12px; font-size: .76rem; border-radius: 10px; }
+    button.danger { background: rgba(251,113,133,.1); color: var(--red); border: 1px solid rgba(251,113,133,.45); box-shadow: none; }
+    .status-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .pill { display: inline-block; padding: 5px 11px; border-radius: 99px; font: .74rem ui-monospace, monospace; border: 1px solid var(--border); background: rgba(255,255,255,.05); }
+    .ok { border-color: rgba(52,211,153,.55); color: var(--green); background: rgba(52,211,153,.09); box-shadow: 0 0 14px -4px rgba(52,211,153,.6); }
+    .warn { border-color: rgba(251,113,133,.55); color: var(--red); background: rgba(251,113,133,.09); box-shadow: 0 0 14px -4px rgba(251,113,133,.6); }
+    .brass-pill { border-color: rgba(251,191,106,.55); color: var(--brass); background: rgba(251,191,106,.09); }
+    .pair-badge { display: inline-block; font: .66rem ui-monospace, monospace; padding: 2px 8px; border-radius: 99px; color: var(--brass); border: 1px solid rgba(251,191,106,.5); margin-bottom: 6px; }
+    .reel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 16px; margin-top: 14px; perspective: 1000px; }
+    .reel-card { cursor: pointer; padding: 10px; border-radius: 16px; border: 1px solid var(--border); background: rgba(10,8,20,.55);
+            transform-style: preserve-3d; transition: transform .25s ease-out, box-shadow .25s, border-color .25s; will-change: transform;
+            box-shadow: 0 16px 30px -18px rgba(0,0,0,.9); }
+    .reel-card:hover { border-color: rgba(167,139,250,.7); box-shadow: 0 28px 44px -18px rgba(167,139,250,.45); }
+    .reel-card.selected { border-color: var(--pink); background: rgba(255,79,163,.1); box-shadow: 0 0 0 2px rgba(255,79,163,.45), 0 28px 44px -18px rgba(255,79,163,.55); }
+    .reel-thumb { display: block; width: 100%; aspect-ratio: 9/14; object-fit: cover; border-radius: 11px; background: rgba(255,255,255,.06); margin-bottom: 8px; }
+    .reel-cap { font-size: .78rem; line-height: 1.35; }
+    .reel-meta { font: .68rem ui-monospace, monospace; color: var(--muted); margin-top: 4px; word-break: break-all; }
+    .reel-link { color: var(--violet); font-size: .72rem; text-decoration: none; }
+    .rule-item, .log-item { padding: 14px 16px; margin-top: 12px; border-radius: 16px; border: 1px solid var(--border); background: rgba(10,8,20,.5);
+            transform-style: preserve-3d; transition: transform .25s ease-out, box-shadow .25s; box-shadow: 0 14px 26px -18px rgba(0,0,0,.9); }
+    .log-item { animation: slidein .45s cubic-bezier(.2,.8,.2,1) both; }
+    @keyframes slidein { from { opacity: 0; transform: translateX(-18px); } to { opacity: 1; transform: none; } }
+    .rule-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .kw { font: 800 1rem ui-monospace, monospace; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .muted { color: var(--muted); font-size: .84rem; }
+    .hidden { display: none !important; }
+    .mono { font: .8rem ui-monospace, monospace; word-break: break-word; }
     .row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .selected-banner {
-      border: 1px solid var(--brass);
-      background: #1B1810;
-      padding: 10px 12px;
-      margin-top: 10px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .check-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 0.84rem; color: var(--ink); }
-    .check-row input { width: auto; }
+    .selected-banner { margin-top: 14px; padding: 12px 14px; border-radius: 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px;
+            border: 1px solid rgba(255,79,163,.5); background: rgba(255,79,163,.09); }
+    .check-row { display: flex; align-items: center; gap: 9px; margin-top: 12px; font-size: .86rem; }
+    .check-row input { width: auto; accent-color: var(--pink); }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
   </style>
 </head>
 <body>
+  <canvas id="bg3d"></canvas>
   <div class="wrap">
     <header>
       <div>
-        <div class="tag">SR KING SELF-HOSTED ENGINE V4</div>
+        <div class="tag">SR KING SELF-HOSTED ENGINE V5</div>
         <h1>Per-Reel Comment-to-DM + Follow Gate</h1>
       </div>
-      <div id="auth-controls" class="row-actions"></div>
+      <div class="row-actions"><span class="live off" id="live-badge"><i></i><b id="live-txt">OFFLINE</b></span><div id="auth-controls" class="row-actions"></div></div>
     </header>
 
     <section id="login-box" class="card">
@@ -827,6 +796,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div>
               <label>OWN USERNAME (ANTI-LOOP)</label>
               <input id="s-own" placeholder="srking5306" />
+            </div>
+            <div>
+              <label>META_APP_SECRET (WEBHOOK SECURITY)</label>
+              <input id="s-secret" type="password" placeholder="App Settings -> Basic -> App Secret (blank = keep)" />
             </div>
             <div>
               <label>NEW ADMIN PIN (OPTIONAL)</label>
@@ -926,6 +899,78 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script>
+    (function () {
+      try {
+        if (!window.THREE) return;
+        var cv = document.getElementById('bg3d');
+        var R = new THREE.WebGLRenderer({ canvas: cv, antialias: true, alpha: true });
+        R.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        var S = new THREE.Scene();
+        S.fog = new THREE.FogExp2(0x07060d, 0.04);
+        var C = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
+        C.position.z = 9;
+        var knot = new THREE.Mesh(new THREE.TorusKnotGeometry(1.7, 0.5, 240, 36),
+          new THREE.MeshPhysicalMaterial({ color: 0xb06cff, metalness: 0.55, roughness: 0.16, clearcoat: 1, clearcoatRoughness: 0.06 }));
+        knot.position.set(4.2, 0.6, -3);
+        S.add(knot);
+        var ico = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1),
+          new THREE.MeshPhysicalMaterial({ color: 0xff5a8f, metalness: 0.35, roughness: 0.14, clearcoat: 1, flatShading: true }));
+        ico.position.set(-5, -2, -4);
+        S.add(ico);
+        var ring = new THREE.Mesh(new THREE.TorusGeometry(1.2, 0.14, 24, 120),
+          new THREE.MeshPhysicalMaterial({ color: 0xfb923c, metalness: 0.7, roughness: 0.2, clearcoat: 1 }));
+        ring.position.set(-3.5, 3, -5);
+        S.add(ring);
+        S.add(new THREE.AmbientLight(0x6a5a9a, 0.55));
+        var l1 = new THREE.PointLight(0xff3d9a, 2.2, 40); l1.position.set(6, 4, 6); S.add(l1);
+        var l2 = new THREE.PointLight(0x4f8bff, 2.0, 40); l2.position.set(-7, -3, 5); S.add(l2);
+        var l3 = new THREE.PointLight(0xffb36b, 1.6, 40); l3.position.set(0, 6, 2); S.add(l3);
+        var N = 380, pos = new Float32Array(N * 3), i;
+        for (i = 0; i < N; i++) { pos[i*3] = (Math.random()-.5)*30; pos[i*3+1] = (Math.random()-.5)*20; pos[i*3+2] = (Math.random()-.5)*20 - 4; }
+        var g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        var pts = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xd8c8ff, size: 0.05, transparent: true, opacity: 0.8 }));
+        S.add(pts);
+        var mx = 0, my = 0, sy = 0;
+        window.addEventListener('pointermove', function (e) { mx = e.clientX / innerWidth - .5; my = e.clientY / innerHeight - .5; });
+        window.addEventListener('scroll', function () { sy = window.scrollY / Math.max(1, document.body.scrollHeight); });
+        function size() { R.setSize(innerWidth, innerHeight, false); C.aspect = innerWidth / innerHeight; C.updateProjectionMatrix(); }
+        window.addEventListener('resize', size); size();
+        var reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+        function tick(t) {
+          t *= 0.001;
+          knot.rotation.x = t * 0.25; knot.rotation.y = t * 0.35;
+          ico.rotation.x = t * 0.3; ico.rotation.y = -t * 0.22; ico.position.y = -2 + Math.sin(t) * 0.35;
+          ring.rotation.x = t * 0.5; ring.rotation.y = t * 0.2;
+          pts.rotation.y = t * 0.012;
+          C.position.x += (mx * 1.6 - C.position.x) * 0.05;
+          C.position.y += (-my * 1.1 - sy * 3 - C.position.y) * 0.05;
+          C.lookAt(0, -sy * 2, 0);
+          R.render(S, C);
+          if (!reduce && !document.hidden) requestAnimationFrame(tick); else if (!reduce) setTimeout(function () { requestAnimationFrame(tick); }, 500);
+        }
+        requestAnimationFrame(tick);
+      } catch (e) { /* background is optional */ }
+    })();
+
+    // 3D tilt on reel / rule cards
+    (function () {
+      if (!window.matchMedia || !matchMedia('(hover: hover)').matches) return;
+      var cur = null;
+      document.addEventListener('mousemove', function (e) {
+        var el = e.target.closest ? e.target.closest('.reel-card, .rule-item') : null;
+        if (cur && cur !== el) cur.style.transform = '';
+        cur = el;
+        if (!el) return;
+        var r = el.getBoundingClientRect();
+        var x = (e.clientX - r.left) / r.width - .5, y = (e.clientY - r.top) / r.height - .5;
+        el.style.transform = 'perspective(700px) rotateX(' + (-y * 9).toFixed(2) + 'deg) rotateY(' + (x * 11).toFixed(2) + 'deg) translateZ(10px)';
+      });
+      document.addEventListener('mouseleave', function () { if (cur) cur.style.transform = ''; });
+    })();
+  </script>
   <script>
     let PIN = sessionStorage.getItem('srk_igdm_pin') || '';
     let selectedReel = { id: '', label: '', thumb: '', permalink: '', pair_count: 1 };
@@ -967,11 +1012,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
     }
 
-    async function loadState() {
+    async function loadState(live = false) {
       const data = await api('/api/state');
       cachedRules = data.rules || [];
       loginBox.classList.add('hidden');
       appPanel.classList.remove('hidden');
+      setLive(true);
       document.getElementById('auth-controls').innerHTML = '<button class="outline sm" id="logout-btn">Lock</button>';
       document.getElementById('logout-btn').onclick = () => {
         sessionStorage.removeItem('srk_igdm_pin');
@@ -985,15 +1031,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <span class="pill ${env.user_id_set ? 'ok' : 'warn'}">IG_USER_ID: ${env.user_id_set ? 'SET (' + esc(env.user_id) + ')' : 'MISSING'}</span>
         <span class="pill ok">VERIFY_TOKEN: ${esc(env.verify_token)}</span>
         <span class="pill ok">IG API: ${esc(env.graph_host)}</span>
+        <span class="pill ${env.signature_check ? 'ok' : 'warn'}">SIGNATURE CHECK: ${env.signature_check ? 'ON' : 'OFF (set META_APP_SECRET)'}</span>
+        <span class="pill ${env.persistent_db ? 'ok' : 'warn'}">DB: ${env.persistent_db ? 'PERSISTENT' : 'TEMPORARY - rules lost on restart'}</span>
       `;
 
-      document.getElementById('s-uid').value = env.user_id || '';
-      document.getElementById('s-verify').value = env.verify_token || '';
-      document.getElementById('s-host').value = env.graph_host || 'graph.facebook.com';
-      document.getElementById('s-own').value = env.own_username || 'srking5306';
+      if (!live) {
+        document.getElementById('s-uid').value = env.user_id || '';
+        document.getElementById('s-verify').value = env.verify_token || '';
+        document.getElementById('s-host').value = env.graph_host || 'graph.facebook.com';
+        document.getElementById('s-own').value = env.own_username || 'srking5306';
+      }
 
       const rulesEl = document.getElementById('rules-list');
-      rulesEl.innerHTML = cachedRules.length ? cachedRules.map(r => {
+      if (!live) rulesEl.innerHTML = cachedRules.length ? cachedRules.map(r => {
         const idCount = r.media_id === '*' ? 0 : r.media_id.split(',').filter(Boolean).length;
         const badgeText = r.media_id === '*' ? 'ALL REELS (*)' : (idCount > 1 ? `${idCount} REELS LINKED` : 'REEL: ' + esc(r.media_id));
         return `
@@ -1018,8 +1068,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }).join('') : '<p class="muted">No rules yet. Click "Load My Instagram Reels" above to attach a rule to a specific Reel.</p>';
 
       const logsEl = document.getElementById('logs-list');
-      logsEl.innerHTML = data.logs.length ? data.logs.map(l => {
-        const good = ['DM_SENT', 'DM_UNLOCKED', 'FOLLOW_GATE_SENT', 'SIMULATED', 'SIMULATED_UNLOCKED'].includes(l.status);
+      const sig = JSON.stringify(data.logs.map(l => l.id));
+      const changed = sig !== window._logSig;
+      window._logSig = sig;
+      if (changed) logsEl.innerHTML = data.logs.length ? data.logs.map(l => {
+        const good = ['DM_SENT', 'DM_UNLOCKED', 'FOLLOW_GATE_SENT', 'SIMULATED', 'SIMULATED_UNLOCKED', 'WEBHOOK_RAW'].includes(l.status);
         return `
         <div class="log-item">
           <div class="rule-head">
@@ -1099,6 +1152,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       };
       const tok = document.getElementById('s-token').value.trim();
       if (tok) payload.IG_ACCESS_TOKEN = tok;
+      const sec = document.getElementById('s-secret').value.trim();
+      if (sec) payload.META_APP_SECRET = sec;
       const newPin = document.getElementById('s-pin').value.trim();
       if (newPin) payload.ADMIN_PIN = newPin;
       try {
@@ -1109,6 +1164,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           document.getElementById('s-pin').value = '';
         }
         document.getElementById('s-token').value = '';
+        document.getElementById('s-secret').value = '';
         msg.textContent = 'Saved! Click "Load My Instagram Reels".';
         await loadState();
       } catch (e) {
@@ -1130,9 +1186,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         st.textContent = `Loaded ${res.items.length} Reel group(s). Tap one to select:`;
         grid.classList.remove('hidden');
-        grid.innerHTML = res.items.map(m => `
-          <div class="reel-card ${selectedReel.id === m.id ? 'selected' : ''}" data-id="${esc(m.id)}"
-               onclick='selectReelCard(${JSON.stringify(m.id)}, ${JSON.stringify(m.caption || m.media_type)}, ${JSON.stringify(m.thumb || "")}, ${JSON.stringify(m.permalink || "")}, ${m.pair_count || 1})'>
+        window._reelItems = res.items;
+        grid.innerHTML = res.items.map((m, idx) => `
+          <div class="reel-card ${selectedReel.id === m.id ? 'selected' : ''}" data-id="${esc(m.id)}" data-idx="${idx}">
             ${m.pair_count > 1 ? `<div class="pair-badge">${m.pair_count} LINKED (TRIAL + PUBLIC)</div>` : ''}
             ${m.thumb ? `<img class="reel-thumb" src="${esc(m.thumb)}" loading="lazy" alt="" />` : '<div class="reel-thumb"></div>'}
             <div class="reel-meta">${esc(m.timestamp)} | ${m.like_count || 0} likes</div>
@@ -1141,6 +1197,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div class="reel-meta">ID: ${esc(m.id)}</div>
           </div>
         `).join('');
+        grid.querySelectorAll('.reel-card').forEach(el => {
+          el.addEventListener('click', () => {
+            const m = window._reelItems[Number(el.dataset.idx)];
+            setSelectedReel(m.id, m.caption || m.media_type || '', m.thumb || '', m.permalink || '', m.pair_count || 1);
+          });
+        });
       } catch (e) {
         st.textContent = 'Could not load Reels: ' + e.message;
         grid.classList.add('hidden');
@@ -1206,13 +1268,62 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       loadState();
     };
 
-    document.getElementById('refresh-btn').onclick = loadState;
+    document.getElementById('refresh-btn').onclick = () => loadState();
 
-    if (PIN) loadState().catch(() => {});
+    function setLive(on) {
+      document.getElementById('live-badge').classList.toggle('off', !on);
+      document.getElementById('live-txt').textContent = on ? 'LIVE' : 'OFFLINE';
+    }
+    setInterval(async () => {
+      if (!PIN || document.hidden || appPanel.classList.contains('hidden')) return;
+      try { await loadState(true); setLive(true); } catch (e) { setLive(false); }
+    }, 5000);
+    if (PIN) loadState().then(() => setLive(true)).catch(() => {});
   </script>
 </body>
 </html>
 """
+
+
+def process_webhook(payload: dict):
+    results = []
+    try:
+        for entry in payload.get("entry", []):
+            for change in entry.get("changes", []):
+                if change.get("field") == "comments":
+                    val = change.get("value") or {}
+                    comment_id = str(val.get("id") or "")
+                    text = str(val.get("text") or "")
+                    frm = val.get("from") or {}
+                    username = str(frm.get("username") or "")
+                    media_id = str((val.get("media") or {}).get("id") or "")
+                    if comment_id and text:
+                        results.append(handle_comment_event(comment_id, username, text, media_id, dry_run=False, from_id=str(frm.get("id") or "")))
+
+            for msg_ev in entry.get("messaging", []):
+                sender_id = str((msg_ev.get("sender") or {}).get("id") or "")
+                if not sender_id or sender_id == get_cfg("IG_USER_ID"):
+                    continue
+                pb = msg_ev.get("postback")
+                if pb:
+                    pb_payload = str(pb.get("payload") or "")
+                    if pb_payload.startswith("VERIFY_FOLLOW:"):
+                        try:
+                            rid = int(pb_payload.split(":", 1)[1])
+                        except ValueError:
+                            rid = None
+                        results.append(handle_follow_verify_event(sender_id, rid, trigger_text="Button: I'm Following"))
+                    continue
+                msg = msg_ev.get("message")
+                if msg and not msg.get("is_echo"):
+                    txt = str(msg.get("text") or "").strip()
+                    if txt and re.search(r"\b(done|followed|following|ok|yes|haan|kar diya|ho gaya)\b", txt.lower()):
+                        results.append(handle_follow_verify_event(sender_id, None, trigger_text=txt))
+        for r in results:
+            if r.get("status") in ("NO_PENDING", "NO_RULE"):
+                add_log("system", "", "", "-", r["status"], str(r.get("detail", ""))[:200])
+    except Exception as e:
+        add_log("system", "", "", "-", "WEBHOOK_ERROR", repr(e)[:300])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1235,6 +1346,16 @@ class Handler(BaseHTTPRequestHandler):
         pin = (self.headers.get("X-Admin-Pin") or "").strip()
         return hmac.compare_digest(pin, get_cfg("ADMIN_PIN") or "5306")
 
+    def _parse(self, raw: bytes):
+        try:
+            d = json.loads(raw.decode("utf-8") or "{}")
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+        self._json(400, {"error": "Invalid JSON body"})
+        return None
+
     def _read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length") or "0")
         return self.rfile.read(min(length, 1024 * 1024)) if length > 0 else b""
@@ -1245,7 +1366,7 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if path == "/health":
-            self._json(200, {"ok": True, "service": "srking-ig-comment-dm", "version": 4, "db": DB_PATH})
+            self._json(200, {"ok": True, "service": "srking-ig-comment-dm", "version": 5, "db": DB_PATH})
             return
 
         if path == "/webhook":
@@ -1275,6 +1396,8 @@ class Handler(BaseHTTPRequestHandler):
                     "verify_token": get_cfg("WEBHOOK_VERIFY_TOKEN"),
                     "graph_host": get_cfg("IG_GRAPH_HOST"),
                     "own_username": get_cfg("IG_OWN_USERNAME"),
+                    "signature_check": bool(get_cfg("META_APP_SECRET")),
+                    "persistent_db": DB_PATH != ":memory:" and not DB_PATH.startswith("/tmp"),
                 },
                 "rules": rules,
                 "logs": logs,
@@ -1315,48 +1438,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "Invalid JSON"})
                 return
 
-            results = []
-            for entry in payload.get("entry", []):
-                # 1. Comment events (field == "comments")
-                for change in entry.get("changes", []):
-                    if change.get("field") == "comments":
-                        val = change.get("value") or {}
-                        comment_id = str(val.get("id") or "")
-                        text = str(val.get("text") or "")
-                        username = str((val.get("from") or {}).get("username") or "")
-                        media_id = str((val.get("media") or {}).get("id") or "")
-                        if comment_id and text:
-                            results.append(handle_comment_event(comment_id, username, text, media_id, dry_run=False))
-
-                # 2. Messaging postbacks ("I'm Following" button) & DM replies ("DONE")
-                for msg_ev in entry.get("messaging", []):
-                    sender_id = str((msg_ev.get("sender") or {}).get("id") or "")
-                    if not sender_id or sender_id == get_cfg("IG_USER_ID"):
-                        continue
-                    pb = msg_ev.get("postback")
-                    if pb:
-                        pb_payload = str(pb.get("payload") or "")
-                        if pb_payload.startswith("VERIFY_FOLLOW:"):
-                            try:
-                                rid = int(pb_payload.split(":", 1)[1])
-                            except ValueError:
-                                rid = None
-                            results.append(handle_follow_verify_event(sender_id, rid, trigger_text="Button: I'm Following"))
-                        continue
-                    msg = msg_ev.get("message")
-                    if msg and not msg.get("is_echo"):
-                        txt = str(msg.get("text") or "").strip()
-                        if txt and re.search(r"\b(done|followed|following|ok|yes|haan|kar diya|ho gaya)\b", txt.lower()):
-                            results.append(handle_follow_verify_event(sender_id, None, trigger_text=txt))
-
-            self._json(200, {"ok": True, "handled": len(results), "results": results})
+            try:
+                summary = "object=%s entries=%d fields=%s" % (
+                    payload.get("object"), len(payload.get("entry", [])),
+                    sorted({c.get("field") for e in payload.get("entry", []) for c in e.get("changes", [])} |
+                           {"messaging" for e in payload.get("entry", []) if e.get("messaging")}))
+            except Exception:
+                summary = "unparsable structure"
+            add_log("meta-webhook", "", "", "-", "WEBHOOK_RAW", summary)
+            # Reply 200 immediately; do the slow Meta API calls in the background.
+            self._json(200, {"ok": True, "queued": True})
+            threading.Thread(target=process_webhook, args=(payload,), daemon=True).start()
             return
 
         if path == "/api/settings":
             if not self._check_auth():
                 self._json(401, {"error": "Unauthorized"})
                 return
-            data = json.loads(raw.decode("utf-8") or "{}")
+            data = self._parse(raw)
+            if data is None:
+                return
             set_cfg(data)
             self._json(200, {"ok": True})
             return
@@ -1365,7 +1466,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._check_auth():
                 self._json(401, {"error": "Unauthorized"})
                 return
-            data = json.loads(raw.decode("utf-8") or "{}")
+            data = self._parse(raw)
+            if data is None:
+                return
             kw = (data.get("keyword") or "").strip()
             media_id = (data.get("media_id") or "").strip()
             dm_text = (data.get("dm_text") or "").strip()
@@ -1400,7 +1503,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._check_auth():
                 self._json(401, {"error": "Unauthorized"})
                 return
-            data = json.loads(raw.decode("utf-8") or "{}")
+            data = self._parse(raw)
+            if data is None:
+                return
             res = handle_comment_event(
                 comment_id=f"sim_{int(time.time())}",
                 username=data.get("username", "demo_viewer"),
@@ -1421,7 +1526,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(401, {"error": "Unauthorized"})
                 return
             rid = path.split("/")[-1]
-            data = json.loads(self._read_body().decode("utf-8") or "{}")
+            data = self._parse(self._read_body())
+            if data is None:
+                return
             fields = []
             vals = []
             for col in ("keyword", "media_id", "media_label", "media_thumb", "media_permalink", "dm_text", "public_reply", "require_follow", "follow_prompt", "enabled"):
@@ -1462,7 +1569,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     init_db()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"[SRKingIGDM] Running v4 on http://127.0.0.1:{PORT}/ (DB: {DB_PATH})", flush=True)
+    print(f"[SRKingIGDM] Running v5 on http://127.0.0.1:{PORT}/ (DB: {DB_PATH})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
