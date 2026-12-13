@@ -1,29 +1,25 @@
-# SR KING Instagram Comment-to-DM - Hostless.cloud / Termux Environment Variables
-# Copy-paste these into Hostless.cloud -> Environment Variables
+# SR KING Instagram Comment-to-DM v8 — Hostless.cloud / Railway / Termux Environment Variables
+# Copy-paste these into your hosting panel -> Environment Variables
 
-# 1. Paste from Meta Dashboard -> Step 2 (Generate access tokens)
-IG_ACCESS_TOKEN=PASTE_YOUR_META_ACCESS_TOKEN_HERE
+# 1. Public domain (used for OAuth Redirect URI & Meta Data Deletion callback)
+PUBLIC_URL=https://ig.srkings.in
 
-# 2. Paste your @srking5306 Instagram User ID (shown in Meta Dashboard Step 2)
-IG_USER_ID=PASTE_YOUR_IG_USER_ID_HERE
+# 2. Meta App Credentials (from developers.facebook.com -> App Settings -> Basic)
+META_APP_ID=PASTE_YOUR_META_APP_ID_HERE
+META_APP_SECRET=PASTE_YOUR_META_APP_SECRET_HERE
 
 # 3. Pre-filled (keep as-is or change to your own secret)
 IG_OWN_USERNAME=srking5306
 WEBHOOK_VERIFY_TOKEN=srking_dm_verify_2026
 ADMIN_PIN=5306
 
-# 4. Graph API Host:
-#    - Keep graph.instagram.com if token came from Instagram Login
-#    - Change to graph.facebook.com if token came from Facebook Login for Business
+# 4. Graph API Host (Facebook Login for Business uses graph.facebook.com)
 IG_GRAPH_HOST=graph.facebook.com
 IG_GRAPH_VERSION=v21.0
 
-# Optional: Meta App Secret (from App Settings -> Basic) for webhook signature check
-META_APP_SECRET=
+# 5. Optional manual token override (not needed if using 1-click Connect Instagram button)
+IG_ACCESS_TOKEN=
+IG_USER_ID=
 
-# Persistent disk: mount a volume at /data (DATA_DIR) so rules survive restarts
+# 6. Persistent disk: mount a volume at /data so rules & tokens survive restarts
 DATA_DIR=/data
-
-# Optional (or set in dashboard Settings): Instagram app ID/secret for the Connect button
-IG_APP_ID=
-IG_APP_SECRET=

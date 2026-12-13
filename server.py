@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """
-SR KING Comment-to-DM Auto-Reply Engine v4 (Complete Production Edition)
+SR KING Comment-to-DM Auto-Reply Engine v8 (Production Web App Edition)
 - 100% Python 3.11 stdlib (Zero external pip dependencies; Hostless.cloud / Docker / Termux ready)
-- Per-Reel Visual Picker with automatic Trial + Public pair linking & smart public-thumbnail priority
-- Built-in Follow-to-Unlock (Follow Check via Meta User Profile API `is_user_follow_business`)
-  - Step 1 (Comment): Sends follow-gate DM with "I'm Following" postback button (with quick-reply fallback)
-  - Step 2 (Button tap or "DONE" reply): Verifies live `is_user_follow_business` and unlocks the real DM
-- Strict per-Reel isolation, word-boundary multi-keyword matching, anti-loop protection, comment_id dedupe
-- In-Dashboard Settings (save token, IG User ID, verify token, PIN without re-deploying)
+- Clean, fast, native-scrolling responsive Web App UI (no fixed bottom-bar / 3D scroll lag)
+- Complete Meta / Facebook Login Compliance endpoints:
+  - /auth/callback (OAuth Redirect URI with XSS-safe rendering)
+  - /auth/deauthorize (Deauthorize Callback)
+  - /webhook (Meta Webhook GET verify + HMAC-SHA256 POST handler)
+  - /privacy (Privacy Policy)
+  - /terms (Terms of Service)
+  - /data-deletion (GET instructions/status + POST Meta signed_request callback)
+- Per-Reel Visual Picker with automatic Trial + Public pair linking
+- Built-in Follow-to-Unlock (Meta User Profile API `is_user_follow_business`)
 - Backwards-compatible auto-migrating SQLite schema
 """
 
+import base64
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import threading
@@ -27,6 +34,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+VERSION = 8
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 
@@ -120,6 +128,12 @@ def init_db():
                 status TEXT NOT NULL,
                 detail TEXT
             );
+            CREATE TABLE IF NOT EXISTS deletion_requests (
+                code TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'COMPLETED',
+                created_at TEXT NOT NULL
+            );
         """)
         rule_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rules)").fetchall()}
         if "media_label" not in rule_cols:
@@ -196,7 +210,7 @@ def add_log(username: str, comment_text: str, media_id: str, matched_keyword: st
             "INSERT INTO logs (created_at, username, comment_text, media_id, matched_keyword, status, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (now, username, comment_text[:200], media_id[:80], matched_keyword, status, detail[:400]),
         )
-        conn.execute("DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 100)")
+        conn.execute("DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 120)")
         conn.commit()
         conn.close()
 
@@ -308,11 +322,6 @@ def send_ig_message(payload: dict) -> tuple[bool, str]:
 
 
 def check_user_follows_business(igsid: str) -> tuple[bool | None, str]:
-    """
-    Checks Meta Instagram User Profile API `is_user_follow_business`.
-    Returns (True, detail) if following, (False, detail) if not following,
-    or (None, error_detail) if Meta refuses/errors so we can fail open safely.
-    """
     if not igsid:
         return None, "Missing IGSID"
     ok, body = call_meta_api(f"{igsid}?fields=username,is_user_follow_business", method="GET")
@@ -334,11 +343,6 @@ def caption_fingerprint(caption: str) -> str:
 
 
 def group_trial_public_reels(items: list[dict]) -> list[dict]:
-    """
-    Groups identical Trial + Public Reel pairs into 1 clean card while preferring the
-    highest-engagement (public) Reel's thumbnail & permalink so stale/archived entries
-    never override the real public Reel thumbnail.
-    """
     grouped = []
     by_fp: dict[str, dict] = {}
     for m in items:
@@ -348,7 +352,6 @@ def group_trial_public_reels(items: list[dict]) -> list[dict]:
             grp = by_fp[fp]
             if m["id"] not in grp["ids"]:
                 grp["ids"].append(m["id"])
-            # Prefer public/higher-engagement Reel's thumbnail & permalink (or newest if tied)
             if (eng_score > grp["_eng"]) or (eng_score == grp["_eng"] and m.get("thumb") and m["id"] > grp["_best_id"]):
                 grp["_eng"] = eng_score
                 grp["_best_id"] = m["id"]
@@ -389,7 +392,7 @@ def fetch_instagram_reels(limit: int = 30, group_pairs: bool = True) -> tuple[bo
     token = get_cfg("IG_ACCESS_TOKEN")
     user_id = get_cfg("IG_USER_ID")
     if not token:
-        return False, "Set IG_ACCESS_TOKEN first in API Settings."
+        return False, "Set IG_ACCESS_TOKEN first in API Settings (or use Connect Instagram)."
     fields = urllib.parse.quote("id,caption,media_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count")
     cfg_host = get_cfg("IG_GRAPH_HOST") or "graph.facebook.com"
     other_host = "graph.instagram.com" if cfg_host == "graph.facebook.com" else "graph.facebook.com"
@@ -406,8 +409,10 @@ def fetch_instagram_reels(limit: int = 30, group_pairs: bool = True) -> tuple[bo
         if ok:
             break
     if not ok:
-        return False, ("Meta ne har host/ID combination reject kiya - token is account ka nahi lag raha. "
-                       "Settings tab mein 'Connect Instagram' button se dubara connect karo. Details: " + " || ".join(attempts))
+        return False, (
+            "Meta rejected the token on both hosts. Click 'Connect Instagram' in the Setup section to re-authorize. Details: "
+            + " || ".join(attempts)
+        )
     try:
         parsed = json.loads(body)
         items = []
@@ -482,6 +487,7 @@ def handle_comment_event(comment_id: str, username: str, comment_text: str, medi
         return {
             "status": "SIMULATED",
             "mode": mode,
+            "rule_id": rule["id"],
             "matched_keyword": matched_kw,
             "rule_media_id": rule["media_id"],
             "step1_dm": preview,
@@ -495,7 +501,6 @@ def handle_comment_event(comment_id: str, username: str, comment_text: str, medi
 
     if req_follow:
         gate_text = build_follow_gate_text(rule)
-        # Try interactive postback button first (ManyChat-style Follow Gate)
         btn_payload = {
             "recipient": {"comment_id": comment_id},
             "message": {
@@ -517,12 +522,10 @@ def handle_comment_event(comment_id: str, username: str, comment_text: str, medi
         }
         dm_ok, dm_resp = send_ig_message(btn_payload)
         if not dm_ok:
-            # Clean fallback to text + quick_reply if button template is rejected
             dm_ok, dm_resp = send_ig_message({
                 "recipient": {"comment_id": comment_id},
                 "message": {"text": build_follow_gate_text(rule, with_button=False)},
             })
-        # Extract recipient_id (IGSID) returned by Meta so we can track pending unlock
         if dm_ok:
             try:
                 parsed = json.loads(dm_resp)
@@ -553,7 +556,6 @@ def handle_comment_event(comment_id: str, username: str, comment_text: str, medi
 
 
 def handle_follow_verify_event(igsid: str, rule_id: int | None = None, trigger_text: str = "", dry_run_follows: bool | None = None) -> dict:
-    """Handles Step 2 when user taps 'I'm Following' button or replies 'DONE' in DM."""
     if not igsid:
         return {"status": "SKIPPED", "detail": "No sender IGSID"}
 
@@ -588,7 +590,6 @@ def handle_follow_verify_event(igsid: str, rule_id: int | None = None, trigger_t
     else:
         follows, check_detail = check_user_follows_business(igsid)
 
-    # Fail-closed: unlock ONLY when Meta confirms the follow
     if follows is True:
         if dry_run_follows is not None:
             status = "SIMULATED_UNLOCKED"
@@ -608,12 +609,10 @@ def handle_follow_verify_event(igsid: str, rule_id: int | None = None, trigger_t
                 )
                 conn.commit()
                 conn.close()
-        note = "Follow verified"
         status = "DM_UNLOCKED" if ok else "DM_ERROR"
-        add_log(uname, trigger_text or "I'm Following", rule["media_id"], rule["keyword"], status, f"{note} | {resp[:160]}")
+        add_log(uname, trigger_text or "I'm Following", rule["media_id"], rule["keyword"], status, f"Follow verified | {resp[:160]}")
         return {"status": status, "unlocked": ok, "detail": resp}
 
-    # Not following yet!
     own = get_cfg("IG_OWN_USERNAME") or "srking5306"
     if follows is None:
         nf_status = "VERIFY_ERROR"
@@ -650,30 +649,99 @@ def handle_follow_verify_event(igsid: str, rule_id: int | None = None, trigger_t
     return {"status": nf_status, "unlocked": False, "detail": resp}
 
 
+def _safe_int(val, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def verify_meta_signature(raw_body: bytes, sig_header: str) -> bool:
-    secrets = [x for x in (get_cfg("META_APP_SECRET"), get_cfg("IG_APP_SECRET")) if x]
-    if not secrets:
-        return True
+    secrets_list = [x for x in (get_cfg("META_APP_SECRET"), get_cfg("IG_APP_SECRET")) if x]
+    if not secrets_list:
+        return os.environ.get("ALLOW_UNSIGNED_DEV", "").strip() == "1"
     if not sig_header or not sig_header.startswith("sha256="):
         return False
-    for sec in secrets:
+    for sec in secrets_list:
         expected = "sha256=" + hmac.new(sec.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
         if hmac.compare_digest(expected, sig_header.strip()):
             return True
     return False
 
 
-# ================= Instagram OAuth ("Connect Instagram" like ManyChat) =================
-OAUTH_STATES: dict = {}
+def parse_signed_request(signed_request: str) -> tuple[bool, dict | str]:
+    """Parses and verifies Meta's base64url signed_request (used for Data Deletion & Deauthorize callbacks)."""
+    if not signed_request or "." not in signed_request:
+        return False, "Missing or malformed signed_request"
+    encoded_sig, payload_b64 = signed_request.split(".", 1)
+
+    def _b64url_decode(s: str) -> bytes:
+        s = s.replace("-", "+").replace("_", "/")
+        pad = (-len(s)) % 4
+        return base64.b64decode(s + ("=" * pad))
+
+    try:
+        sig = _b64url_decode(encoded_sig)
+        data = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    except Exception as e:
+        return False, f"Decode error: {e}"
+
+    if not isinstance(data, dict):
+        return False, "signed_request payload must be a JSON object"
+    alg = str(data.get("algorithm") or "HMAC-SHA256").upper()
+    if alg != "HMAC-SHA256":
+        return False, f"Unsupported signed_request algorithm: {alg}"
+
+    secrets_list = [x for x in (get_cfg("META_APP_SECRET"), get_cfg("IG_APP_SECRET")) if x]
+    if not secrets_list:
+        if os.environ.get("ALLOW_UNSIGNED_DEV", "").strip() == "1":
+            return True, data
+        return False, "META_APP_SECRET not configured"
+
+    for sec in secrets_list:
+        expected = hmac.new(sec.encode("utf-8"), payload_b64.encode("utf-8"), hashlib.sha256).digest()
+        if hmac.compare_digest(sig, expected):
+            return True, data
+    return False, "Invalid signed_request signature" 
+
+
+# ================= Instagram / Facebook OAuth =================
+OAUTH_STATES: dict[str, float] = {}
+OAUTH_LOCK = threading.Lock()
+AUTH_FAILS: dict[str, list[float]] = {}
+AUTH_LOCK = threading.Lock()
 FB_SCOPES = "pages_show_list,pages_read_engagement,pages_manage_metadata,pages_messaging,instagram_basic,instagram_manage_comments,instagram_manage_messages,business_management"
+FB_VER = "v21.0"
+
+
+def issue_oauth_state() -> str:
+    now = time.time()
+    st = secrets.token_urlsafe(16)
+    with OAUTH_LOCK:
+        cutoff = now - 600
+        for k in [k for k, v in OAUTH_STATES.items() if v < cutoff]:
+            OAUTH_STATES.pop(k, None)
+        if len(OAUTH_STATES) >= 200:
+            oldest = sorted(OAUTH_STATES.items(), key=lambda x: x[1])[:50]
+            for k, _ in oldest:
+                OAUTH_STATES.pop(k, None)
+        OAUTH_STATES[st] = now
+    return st
+
+
+def consume_oauth_state(st: str) -> float:
+    with OAUTH_LOCK:
+        return OAUTH_STATES.pop(st, 0.0)
 
 
 def public_base(handler) -> str:
     env = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
-    if env:
+    if env and re.fullmatch(r"https?://[a-zA-Z0-9.-]+(?::\d{1,5})?", env):
         return env
-    host = (handler.headers.get("X-Forwarded-Host") or handler.headers.get("Host") or "localhost").split(",")[0].strip()
-    proto = (handler.headers.get("X-Forwarded-Proto") or ("http" if host.startswith(("localhost", "127.")) else "https")).split(",")[0].strip()
+    raw_host = (handler.headers.get("X-Forwarded-Host") or handler.headers.get("Host") or "localhost").split(",")[0].strip()
+    host = raw_host if re.fullmatch(r"[a-zA-Z0-9.-]+(?::\d{1,5})?", raw_host) else "localhost"
+    raw_proto = (handler.headers.get("X-Forwarded-Proto") or ("http" if host.startswith(("localhost", "127.")) else "https")).split(",")[0].strip().lower()
+    proto = raw_proto if raw_proto in ("http", "https") else "https"
     return f"{proto}://{host}"
 
 
@@ -688,11 +756,7 @@ def http_json(url: str, data: bytes | None = None, method: str = "GET"):
         return False, str(e)[:300]
 
 
-FB_VER = "v21.0"
-
-
 def derive_app_id() -> str:
-    """The saved token already knows which Meta app it belongs to - no need to type the App ID."""
     tok = get_cfg("IG_ACCESS_TOKEN")
     if not tok:
         return ""
@@ -711,28 +775,50 @@ def complete_oauth(code: str, redirect_uri: str) -> tuple[bool, str]:
     if not ok or not isinstance(r, dict) or not r.get("access_token"):
         return False, f"Code exchange failed: {r}"
     user_tok = r["access_token"]
-    ok, ll = http_json(f"https://graph.facebook.com/{FB_VER}/oauth/access_token?" + urllib.parse.urlencode(
-        {"grant_type": "fb_exchange_token", "client_id": app_id, "client_secret": secret, "fb_exchange_token": user_tok}))
+    ok, ll = http_json(
+        f"https://graph.facebook.com/{FB_VER}/oauth/access_token?"
+        + urllib.parse.urlencode({"grant_type": "fb_exchange_token", "client_id": app_id, "client_secret": secret, "fb_exchange_token": user_tok})
+    )
     if ok and isinstance(ll, dict) and ll.get("access_token"):
-        user_tok = ll["access_token"]   # long-lived user token -> page tokens below never expire
-    ok, acc = http_json(f"https://graph.facebook.com/{FB_VER}/me/accounts?" + urllib.parse.urlencode(
-        {"fields": "id,name,access_token,instagram_business_account{id,username}", "limit": "50", "access_token": user_tok}))
+        user_tok = ll["access_token"]
+    ok, acc = http_json(
+        f"https://graph.facebook.com/{FB_VER}/me/accounts?"
+        + urllib.parse.urlencode({"fields": "id,name,access_token,instagram_business_account{id,username}", "limit": "50", "access_token": user_tok})
+    )
     pages = [x for x in (acc.get("data") if ok and isinstance(acc, dict) else []) or [] if x.get("instagram_business_account")]
     if not pages:
-        return False, ("Koi Facebook Page nahi mila jisse Instagram Business/Creator account linked ho. "
-                       "Instagram app > Settings > Account type and tools > Page connect karo, phir dubara try karo. "
-                       f"(Meta reply: {str(acc)[:150]})")
+        return False, (
+            "Koi Facebook Page nahi mila jisse Instagram Business/Creator account linked ho. "
+            "Instagram app > Settings > Account type and tools > Page connect karo, phir dubara try karo. "
+            f"(Meta reply: {str(acc)[:150]})"
+        )
     cur = get_cfg("IG_USER_ID")
     page = next((x for x in pages if x["instagram_business_account"].get("id") == cur), pages[0])
     ig = page["instagram_business_account"]
-    set_cfg({"IG_ACCESS_TOKEN": page["access_token"], "IG_USER_ID": str(ig.get("id") or ""), "IG_GRAPH_HOST": "graph.facebook.com",
-             "IG_TOKEN_KIND": "page", "IG_TOKEN_EXPIRES": "", "IG_OWN_USERNAME": str(ig.get("username") or get_cfg("IG_OWN_USERNAME"))})
-    sub_ok, sub = http_json(f"https://graph.facebook.com/{FB_VER}/{page['id']}/subscribed_apps?" + urllib.parse.urlencode(
-        {"subscribed_fields": "messages,messaging_postbacks", "access_token": page["access_token"]}), b"", "POST")
+    set_cfg({
+        "IG_ACCESS_TOKEN": page["access_token"],
+        "IG_USER_ID": str(ig.get("id") or ""),
+        "IG_GRAPH_HOST": "graph.facebook.com",
+        "IG_TOKEN_KIND": "page",
+        "IG_TOKEN_EXPIRES": "",
+        "IG_OWN_USERNAME": str(ig.get("username") or get_cfg("IG_OWN_USERNAME")),
+    })
+    sub_ok, sub = http_json(
+        f"https://graph.facebook.com/{FB_VER}/{page['id']}/subscribed_apps?"
+        + urllib.parse.urlencode({"subscribed_fields": "messages,messaging_postbacks", "access_token": page["access_token"]}),
+        b"",
+        "POST",
+    )
     others = ", ".join("@" + str(x["instagram_business_account"].get("username")) for x in pages if x is not page)
-    add_log("system", "", "", "-", "CONNECTED",
-            f"@{ig.get('username')} via Page '{page.get('name')}' | DM webhook subscribe: {'ok' if sub_ok else str(sub)[:140]}"
-            + (f" | other accounts: {others}" if others else ""))
+    add_log(
+        "system",
+        "",
+        "",
+        "-",
+        "CONNECTED",
+        f"@{ig.get('username')} via Page '{page.get('name')}' | DM webhook subscribe: {'ok' if sub_ok else str(sub)[:140]}"
+        + (f" | other accounts: {others}" if others else ""),
+    )
     return True, "@" + str(ig.get("username") or ig.get("id"))
 
 
@@ -743,10 +829,15 @@ def token_refresher():
             exp = int(get_cfg("IG_TOKEN_EXPIRES") or 0)
             tok = get_cfg("IG_ACCESS_TOKEN")
             if tok and exp and exp - time.time() < 15 * 86400 and get_cfg("IG_GRAPH_HOST") == "graph.instagram.com":
-                ok, r = http_json("https://graph.instagram.com/refresh_access_token?" + urllib.parse.urlencode(
-                    {"grant_type": "ig_refresh_token", "access_token": tok}))
+                ok, r = http_json(
+                    "https://graph.instagram.com/refresh_access_token?"
+                    + urllib.parse.urlencode({"grant_type": "ig_refresh_token", "access_token": tok})
+                )
                 if ok and isinstance(r, dict) and r.get("access_token"):
-                    set_cfg({"IG_ACCESS_TOKEN": r["access_token"], "IG_TOKEN_EXPIRES": str(int(time.time()) + int(r.get("expires_in") or 5184000))})
+                    set_cfg({
+                        "IG_ACCESS_TOKEN": r["access_token"],
+                        "IG_TOKEN_EXPIRES": str(int(time.time()) + int(r.get("expires_in") or 5184000)),
+                    })
                     add_log("system", "", "", "-", "TOKEN_REFRESHED", "Auto-refreshed for 60 more days")
                 else:
                     add_log("system", "", "", "-", "TOKEN_REFRESH_FAILED", str(r)[:200])
@@ -754,396 +845,851 @@ def token_refresher():
             add_log("system", "", "", "-", "TOKEN_REFRESH_FAILED", repr(e)[:200])
 
 
-MANIFEST = json.dumps({"name": "SR KING IG DM", "short_name": "SR KING", "start_url": "/", "display": "standalone",
-                       "background_color": "#07060d", "theme_color": "#07060d",
-                       "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}]})
-ICON_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
-            '<stop offset="0" stop-color="#ff4fa3"/><stop offset=".55" stop-color="#a78bfa"/><stop offset="1" stop-color="#fb923c"/></linearGradient></defs>'
-            '<rect width="512" height="512" fill="#07060d"/><rect x="64" y="64" width="384" height="384" rx="110" fill="url(#g)"/>'
-            '<text x="256" y="320" font-size="190" font-family="Arial" font-weight="900" text-anchor="middle" fill="#fff">SR</text></svg>')
+# ================= Static Assets & Legal / Meta Compliance Pages =================
+MANIFEST = json.dumps({
+    "name": "SR KING IG DM",
+    "short_name": "SR KING",
+    "start_url": "/",
+    "display": "browser",
+    "background_color": "#09090b",
+    "theme_color": "#09090b",
+    "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}],
+})
 
-CALLBACK_PAGE = """<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="%(delay)s;url=/"><title>Instagram connect</title></head>
-<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#07060d;color:#f5f3ff;font-family:system-ui,sans-serif;text-align:center;padding:24px">
-<div><div style="font-size:64px">%(icon)s</div><h2 style="margin:8px 0">%(title)s</h2><p style="opacity:.75;max-width:420px;word-break:break-word">%(msg)s</p>
-<a href="/" style="color:#a78bfa">Dashboard kholo</a></div></body></html>"""
+ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
+    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0" stop-color="#e1306c"/><stop offset="1" stop-color="#f97316"/>'
+    '</linearGradient></defs>'
+    '<rect width="512" height="512" rx="112" fill="#09090b"/>'
+    '<rect x="44" y="44" width="424" height="424" rx="92" fill="url(#g)"/>'
+    '<text x="256" y="324" font-size="196" font-family="system-ui,sans-serif" font-weight="800" text-anchor="middle" fill="#fff">SR</text>'
+    '</svg>'
+)
 
 
-DASHBOARD_HTML = """<!DOCTYPE html>
+def render_legal_page(title: str, subtitle: str, body_html: str) -> str:
+    safe_title = html.escape(title)
+    safe_sub = html.escape(subtitle)
+    return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#07060d" />
-  <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <link rel="manifest" href="/manifest.json" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{safe_title} — SR KING IG Automation</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <title>SR KING | Comment-to-DM v5</title>
   <style>
-    :root {
-      --ink: #f5f3ff; --muted: rgba(245,243,255,.66); --border: rgba(255,255,255,.13);
-      --pink: #ff4fa3; --violet: #a78bfa; --orange: #fb923c; --green: #34d399; --red: #fb7185;
-      --brass: #fbbf6a; --grad: linear-gradient(120deg, #ff4fa3, #a78bfa 55%, #fb923c);
-    }
-    * { box-sizing: border-box; }
-    html { background: radial-gradient(1200px 700px at 78% -10%, #2a1346 0%, transparent 60%),
-                       radial-gradient(900px 600px at -10% 110%, #3a1230 0%, transparent 55%), #07060d; min-height: 100%; }
-    body { margin: 0; color: var(--ink); line-height: 1.5; padding: 22px 14px 80px;
-           font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
-    #bg3d { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none; }
-    .wrap { position: relative; z-index: 1; max-width: 980px; margin: 0 auto; perspective: 1400px; }
-    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
-             padding: 18px 22px; margin-bottom: 22px; border-radius: 22px; border: 1px solid var(--border);
-             background: linear-gradient(145deg, rgba(255,255,255,.10), rgba(255,255,255,.03));
-             backdrop-filter: blur(20px) saturate(150%); -webkit-backdrop-filter: blur(20px) saturate(150%);
-             box-shadow: 0 30px 60px -28px rgba(0,0,0,.85), inset 0 1px 0 rgba(255,255,255,.22);
-             transform: translateZ(30px); }
-    h1 { margin: 2px 0 0; font-size: 1.55rem; font-weight: 800; letter-spacing: .01em;
-         background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
-    .tag { font-family: ui-monospace, monospace; font-size: .74rem; color: var(--brass); letter-spacing: .12em; text-transform: uppercase; }
-    .live { display: inline-flex; align-items: center; gap: 7px; font: 700 .72rem ui-monospace, monospace; letter-spacing: .14em;
-            padding: 6px 11px; border-radius: 99px; border: 1px solid rgba(52,211,153,.5); color: var(--green); background: rgba(52,211,153,.08); }
-    .live i { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 0 rgba(52,211,153,.7); animation: ping 1.6s infinite; }
-    .live.off { color: var(--red); border-color: rgba(251,113,133,.5); background: rgba(251,113,133,.08); }
-    .live.off i { background: var(--red); animation: none; }
-    @keyframes ping { 70% { box-shadow: 0 0 0 9px rgba(52,211,153,0); } 100% { box-shadow: 0 0 0 0 rgba(52,211,153,0); } }
-    .card { position: relative; padding: 22px; margin-bottom: 20px; border-radius: 22px; border: 1px solid var(--border);
-            background: linear-gradient(150deg, rgba(255,255,255,.085), rgba(255,255,255,.025));
-            backdrop-filter: blur(18px) saturate(140%); -webkit-backdrop-filter: blur(18px) saturate(140%);
-            box-shadow: 0 26px 50px -26px rgba(0,0,0,.85), 0 2px 0 rgba(255,255,255,.04), inset 0 1px 0 rgba(255,255,255,.2);
-            animation: rise .6s cubic-bezier(.2,.8,.2,1) both; }
-    .card::before { content: ''; position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none;
-            background: linear-gradient(140deg, rgba(255,79,163,.5), transparent 35%, transparent 65%, rgba(167,139,250,.45));
-            -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
-    @keyframes rise { from { opacity: 0; transform: translateY(26px) rotateX(8deg); } to { opacity: 1; transform: none; } }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
-    label { display: block; font-size: .72rem; font-family: ui-monospace, monospace; color: var(--brass); margin-bottom: 6px; text-transform: uppercase; letter-spacing: .06em; }
-    input, textarea, select { width: 100%; color: var(--ink); font: inherit; font-size: .92rem; padding: 11px 13px; border-radius: 12px;
-            background: rgba(6,5,14,.55); border: 1px solid var(--border); outline: none; transition: border-color .2s, box-shadow .2s;
-            box-shadow: inset 0 2px 6px rgba(0,0,0,.45); }
-    input:focus, textarea:focus, select:focus { border-color: var(--violet); box-shadow: inset 0 2px 6px rgba(0,0,0,.45), 0 0 0 3px rgba(167,139,250,.25); }
-    select option { background: #120d1f; }
-    textarea { min-height: 80px; resize: vertical; }
-    button { cursor: pointer; font: 700 .86rem inherit; font-family: inherit; color: #fff; padding: 10px 18px; border-radius: 12px; border: 0;
-            background: var(--grad); box-shadow: 0 10px 22px -8px rgba(255,79,163,.7), inset 0 1px 0 rgba(255,255,255,.4), inset 0 -3px 0 rgba(0,0,0,.18);
-            transition: transform .15s, box-shadow .15s, filter .15s; }
-    button:hover { transform: translateY(-2px); filter: brightness(1.08); }
-    button:active { transform: translateY(1px); box-shadow: 0 3px 8px -4px rgba(255,79,163,.7), inset 0 2px 4px rgba(0,0,0,.25); }
-    button.outline { background: rgba(255,255,255,.06); box-shadow: inset 0 1px 0 rgba(255,255,255,.18); border: 1px solid var(--border); color: var(--ink); }
-    button.sm { padding: 6px 12px; font-size: .76rem; border-radius: 10px; }
-    button.danger { background: rgba(251,113,133,.1); color: var(--red); border: 1px solid rgba(251,113,133,.45); box-shadow: none; }
-    .status-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-    .pill { display: inline-block; padding: 5px 11px; border-radius: 99px; font: .74rem ui-monospace, monospace; border: 1px solid var(--border); background: rgba(255,255,255,.05); }
-    .ok { border-color: rgba(52,211,153,.55); color: var(--green); background: rgba(52,211,153,.09); box-shadow: 0 0 14px -4px rgba(52,211,153,.6); }
-    .warn { border-color: rgba(251,113,133,.55); color: var(--red); background: rgba(251,113,133,.09); box-shadow: 0 0 14px -4px rgba(251,113,133,.6); }
-    .brass-pill { border-color: rgba(251,191,106,.55); color: var(--brass); background: rgba(251,191,106,.09); }
-    .pair-badge { display: inline-block; font: .66rem ui-monospace, monospace; padding: 2px 8px; border-radius: 99px; color: var(--brass); border: 1px solid rgba(251,191,106,.5); margin-bottom: 6px; }
-    .reel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 16px; margin-top: 14px; perspective: 1000px; }
-    .reel-card { cursor: pointer; padding: 10px; border-radius: 16px; border: 1px solid var(--border); background: rgba(10,8,20,.55);
-            transform-style: preserve-3d; transition: transform .25s ease-out, box-shadow .25s, border-color .25s; will-change: transform;
-            box-shadow: 0 16px 30px -18px rgba(0,0,0,.9); }
-    .reel-card:hover { border-color: rgba(167,139,250,.7); box-shadow: 0 28px 44px -18px rgba(167,139,250,.45); }
-    .reel-card.selected { border-color: var(--pink); background: rgba(255,79,163,.1); box-shadow: 0 0 0 2px rgba(255,79,163,.45), 0 28px 44px -18px rgba(255,79,163,.55); }
-    .reel-thumb { display: block; width: 100%; aspect-ratio: 9/14; object-fit: cover; border-radius: 11px; background: rgba(255,255,255,.06); margin-bottom: 8px; }
-    .reel-cap { font-size: .78rem; line-height: 1.35; }
-    .reel-meta { font: .68rem ui-monospace, monospace; color: var(--muted); margin-top: 4px; word-break: break-all; }
-    .reel-link { color: var(--violet); font-size: .72rem; text-decoration: none; }
-    .rule-item, .log-item { padding: 14px 16px; margin-top: 12px; border-radius: 16px; border: 1px solid var(--border); background: rgba(10,8,20,.5);
-            transform-style: preserve-3d; transition: transform .25s ease-out, box-shadow .25s; box-shadow: 0 14px 26px -18px rgba(0,0,0,.9); }
-    .log-item { animation: slidein .45s cubic-bezier(.2,.8,.2,1) both; }
-    @keyframes slidein { from { opacity: 0; transform: translateX(-18px); } to { opacity: 1; transform: none; } }
-    .rule-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .kw { font: 800 1rem ui-monospace, monospace; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
-    .muted { color: var(--muted); font-size: .84rem; }
-    .hidden { display: none !important; }
-    .mono { font: .8rem ui-monospace, monospace; word-break: break-word; }
-    .row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .selected-banner { margin-top: 14px; padding: 12px 14px; border-radius: 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px;
-            border: 1px solid rgba(255,79,163,.5); background: rgba(255,79,163,.09); }
-    .check-row { display: flex; align-items: center; gap: 9px; margin-top: 12px; font-size: .86rem; }
-    .check-row input { width: auto; accent-color: var(--pink); }
-    body { padding-top: calc(14px + env(safe-area-inset-top)); padding-bottom: calc(104px + env(safe-area-inset-bottom)); }
-    .tab-hidden { display: none !important; }
-    #tabbar { position: fixed; left: 12px; right: 12px; bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 20; display: flex; gap: 4px;
-            max-width: 520px; margin: 0 auto; padding: 8px; border-radius: 26px; border: 1px solid var(--border);
-            background: rgba(18,13,31,.74); backdrop-filter: blur(24px) saturate(160%); -webkit-backdrop-filter: blur(24px) saturate(160%);
-            box-shadow: 0 22px 44px -10px rgba(0,0,0,.85), inset 0 1px 0 rgba(255,255,255,.2); }
-    #app-panel.hidden + #tabbar { display: none; }
-    #tabbar button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 2px; font-size: .68rem;
-            border-radius: 18px; background: transparent; box-shadow: none; color: var(--muted); }
-    #tabbar button b { font-size: 1.3rem; line-height: 1; }
-    #tabbar button.active { color: #fff; background: linear-gradient(145deg, rgba(255,79,163,.38), rgba(167,139,250,.3));
-            box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 8px 18px -8px rgba(255,79,163,.8); }
-    .connect-box { padding: 16px; margin: 14px 0 6px; border-radius: 18px; border: 1px solid rgba(255,79,163,.4);
-            background: linear-gradient(145deg, rgba(255,79,163,.14), rgba(167,139,250,.08)); }
-    .connect-title { font-weight: 800; font-size: 1.3rem; margin-bottom: 4px; }
-    .connect-box { text-align: center; padding: 28px 18px; margin-top: 4px; }
-    .adv { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 10px; }
-    .adv > summary { cursor: pointer; color: var(--brass); font: .76rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; padding: 8px 0; }
-    button.big { width: 100%; margin-top: 12px; padding: 15px; font-size: 1rem; border-radius: 16px; }
-    @media (max-width: 600px) { .card { padding: 16px; border-radius: 20px; } header { padding: 14px 16px; border-radius: 20px; } h1 { font-size: 1.25rem; } }
-    @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+    :root {{ --bg:#09090b; --card:#111115; --border:rgba(255,255,255,.1); --ink:#f4f4f5; --muted:#a1a1aa; --accent:#e1306c; }}
+    * {{ box-sizing:border-box; }}
+    body {{ margin:0; background:var(--bg); color:var(--ink); font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; line-height:1.65; }}
+    .wrap {{ max-width:780px; margin:0 auto; padding:32px 20px 64px; }}
+    .top {{ display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:24px; padding-bottom:16px; border-bottom:1px solid var(--border); }}
+    .brand {{ font-weight:800; letter-spacing:.02em; color:var(--ink); text-decoration:none; display:inline-flex; align-items:center; gap:10px; }}
+    .badge {{ width:30px; height:30px; border-radius:8px; background:linear-gradient(135deg,#e1306c,#f97316); display:inline-flex; align-items:center; justify-content:center; font-size:.82rem; font-weight:800; color:#fff; }}
+    .card {{ background:var(--card); border:1px solid var(--border); border-radius:16px; padding:28px; }}
+    h1 {{ margin:0 0 6px; font-size:1.6rem; letter-spacing:-.02em; }}
+    h2 {{ margin:24px 0 8px; font-size:1.08rem; color:#fff; }}
+    p, li {{ color:var(--muted); font-size:.95rem; }}
+    ul {{ padding-left:20px; }}
+    a {{ color:#fb7185; }}
+    .sub {{ color:var(--muted); font-size:.86rem; margin-bottom:20px; }}
+    code {{ background:rgba(255,255,255,.07); padding:2px 6px; border-radius:6px; color:#f4f4f5; font-size:.85rem; }}
+    .foot {{ margin-top:24px; display:flex; flex-wrap:wrap; gap:16px; font-size:.84rem; color:var(--muted); }}
   </style>
 </head>
 <body>
-  <canvas id="bg3d"></canvas>
   <div class="wrap">
-    <header>
-      <div>
-        <div class="tag">SR KING SELF-HOSTED ENGINE V5</div>
-        <h1>Per-Reel Comment-to-DM + Follow Gate</h1>
-      </div>
-      <div class="row-actions"><span class="live off" id="live-badge"><i></i><b id="live-txt">OFFLINE</b></span><div id="auth-controls" class="row-actions"></div></div>
-    </header>
+    <div class="top">
+      <a class="brand" href="/"><span class="badge">SR</span> SR KING IG Automation</a>
+      <a href="/" style="font-size:.86rem;text-decoration:none;">Back to Dashboard &rarr;</a>
+    </div>
+    <main class="card">
+      <h1>{safe_title}</h1>
+      <div class="sub">{safe_sub}</div>
+      {body_html}
+    </main>
+    <footer class="foot">
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/terms">Terms of Service</a>
+      <a href="/data-deletion">Data Deletion</a>
+      <a href="/">Dashboard</a>
+    </footer>
+  </div>
+</body>
+</html>"""
 
-    <section id="login-box" class="card">
-      <div class="tag">ADMIN ACCESS</div>
-      <p class="muted">Enter your ADMIN_PIN (default: 5306) to manage per-Reel auto-DM rules, Follow Gate, and API settings.</p>
-      <div style="display:flex; gap:10px; max-width:360px;">
-        <input type="password" id="pin-input" placeholder="Enter PIN" />
+
+def render_callback_page(delay: int, icon: str, title: str, msg: str, ok: bool) -> str:
+    accent = "#10b981" if ok else "#f43f5e"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="refresh" content="{int(delay)};url=/" />
+  <title>{html.escape(title)} — SR KING IG DM</title>
+  <style>
+    body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:#09090b; color:#f4f4f5; font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; padding:24px; }}
+    .box {{ max-width:440px; width:100%; background:#111115; border:1px solid rgba(255,255,255,.1); border-radius:16px; padding:28px; text-align:center; }}
+    .ic {{ font-size:2.5rem; line-height:1; margin-bottom:12px; }}
+    h2 {{ margin:0 0 8px; font-size:1.25rem; color:{accent}; }}
+    p {{ margin:0 0 18px; color:#a1a1aa; font-size:.92rem; word-break:break-word; }}
+    a {{ display:inline-block; padding:10px 18px; border-radius:10px; background:linear-gradient(135deg,#e1306c,#f97316); color:#fff; text-decoration:none; font-weight:600; font-size:.9rem; }}
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div class="ic">{html.escape(icon)}</div>
+    <h2>{html.escape(title)}</h2>
+    <p>{html.escape(msg)}</p>
+    <a href="/">Open Dashboard</a>
+  </div>
+</body>
+</html>"""
+
+
+PRIVACY_BODY = """
+<p>SR KING IG Automation (<code>ig.srkings.in</code>) is a self-hosted creator tool that automates Instagram Reel comment replies and Direct Messages (DMs) using the official Meta Graph API.</p>
+<h2>1. Information We Access</h2>
+<ul>
+  <li><strong>Connected Creator Account:</strong> Your Instagram Business/Creator Account ID, username, linked Facebook Page token, and Reel metadata (ID, caption, thumbnail, permalink) so you can attach auto-DM rules to specific Reels.</li>
+  <li><strong>Webhook Interaction Events:</strong> Public Reel comments matching your configured keywords and follow-verification postbacks/DM replies sent by viewers who interact with your Reels.</li>
+</ul>
+<h2>2. How We Use Information</h2>
+<ul>
+  <li>To deliver the automated DM or public comment reply you configured for a specific Reel.</li>
+  <li>To verify follower status (<code>is_user_follow_business</code>) when Follow-to-Unlock is enabled on a rule.</li>
+  <li>To display recent automation activity logs (last 120 events) inside your PIN-protected dashboard.</li>
+</ul>
+<h2>3. Data Storage &amp; Sharing</h2>
+<p>All rules, tokens, and recent logs are stored strictly in your own self-hosted SQLite database. We never sell, rent, or share user data with third-party advertisers or data brokers.</p>
+<h2>4. Data Retention &amp; Deletion</h2>
+<p>Logs automatically rotate to keep only the most recent 120 events. You can disconnect your account at any time from your Facebook Business Integrations settings or request immediate deletion on our <a href="/data-deletion">Data Deletion page</a>.</p>
+<h2>5. Contact</h2>
+<p>For privacy inquiries, contact the site administrator via <code>srkings.in</code>.</p>
+"""
+
+TERMS_BODY = """
+<p>By using SR KING IG Automation (<code>ig.srkings.in</code>), you agree to the following terms:</p>
+<h2>1. Authorized Use</h2>
+<p>This service is intended solely for Instagram Business and Creator accounts that you own or are explicitly authorized to manage. All messaging and comment actions must comply with Meta Platform Terms and Instagram Community Guidelines.</p>
+<h2>2. User Responsibility</h2>
+<p>You are responsible for keeping your Admin PIN, Meta App Secret, and access tokens confidential, and for ensuring that automated replies do not constitute spam or unauthorized solicitation.</p>
+<h2>3. Service Availability</h2>
+<p>Automation delivery depends on Meta Graph API uptime, webhook delivery, and valid account permissions. The tool is provided "as is" without warranty of uninterrupted availability.</p>
+<h2>4. Account Revocation</h2>
+<p>You may revoke access at any time through Facebook Settings &rarr; Business Integrations, which triggers our deauthorization endpoint and stops further API calls.</p>
+"""
+
+
+# ================= Responsive Web App Dashboard (v8) =================
+DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#09090b" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <title>SR KING | IG Comment-to-DM v8</title>
+  <style>
+    :root {
+      --bg: #09090b;
+      --surface: #111115;
+      --surface-2: #18181f;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --ink: #f4f4f5;
+      --muted: #a1a1aa;
+      --accent: #e1306c;
+      --accent-2: #f97316;
+      --grad: linear-gradient(135deg, #e1306c 0%, #f97316 100%);
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #f43f5e;
+      --radius: 14px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; background: var(--bg); color: var(--ink); }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Clean Sticky Top Bar (Website Style - Never Jumps With Keyboard) */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(9, 9, 11, 0.94);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 12px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--ink);
+    }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: var(--grad);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 0.9rem;
+      color: #fff;
+      flex-shrink: 0;
+    }
+    .brand-text strong { display: block; font-size: 0.96rem; letter-spacing: -0.01em; line-height: 1.2; }
+    .brand-text span { font-size: 0.72rem; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    .topnav {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .topnav a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.84rem;
+      font-weight: 500;
+      padding: 6px 11px;
+      border-radius: 8px;
+      transition: color 0.15s, background-color 0.15s;
+    }
+    .topnav a:hover { color: var(--ink); background: rgba(255, 255, 255, 0.06); }
+
+    .topbar-right { display: flex; align-items: center; gap: 8px; }
+
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font: 700 0.72rem ui-monospace, monospace;
+      letter-spacing: 0.06em;
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      background: rgba(16, 185, 129, 0.1);
+      color: var(--green);
+    }
+    .live-pill i { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+    .live-pill.off {
+      border-color: rgba(244, 63, 94, 0.4);
+      background: rgba(244, 63, 94, 0.1);
+      color: var(--red);
+    }
+    .live-pill.off i { background: var(--red); }
+
+    /* Main Container */
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 24px 18px 64px;
+    }
+
+    /* Cards & Sections */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      margin-bottom: 20px;
+      scroll-margin-top: 76px;
+    }
+    .card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+    .kicker {
+      font: 700 0.72rem ui-monospace, SFMono-Regular, Menlo, monospace;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--amber);
+      margin-bottom: 4px;
+    }
+    h1, h2, h3 { margin: 0; letter-spacing: -0.02em; }
+    .card-title { font-size: 1.15rem; font-weight: 700; color: var(--ink); }
+    .muted { color: var(--muted); font-size: 0.87rem; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.81rem; word-break: break-all; }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+    }
+    .kpi-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; font-family: ui-monospace, monospace; }
+    .kpi-val { font-size: 1.45rem; font-weight: 800; margin-top: 4px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .kpi-sub { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+
+    /* Forms & Buttons */
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    label {
+      display: block;
+      font-size: 0.74rem;
+      font-family: ui-monospace, monospace;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 6px;
+    }
+    input, textarea, select {
+      width: 100%;
+      color: var(--ink);
+      background: #0b0b0f;
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font: inherit;
+      font-size: 0.92rem;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+    textarea { min-height: 88px; resize: vertical; }
+    select option { background: #111115; color: var(--ink); }
+
+    button {
+      cursor: pointer;
+      font: 600 0.86rem inherit;
+      font-family: inherit;
+      color: #fff;
+      background: var(--grad);
+      border: 0;
+      border-radius: 10px;
+      padding: 10px 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: opacity 0.15s, transform 0.12s;
+    }
+    button:hover { opacity: 0.92; }
+    button:active { transform: translateY(1px); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.outline {
+      background: var(--surface-2);
+      color: var(--ink);
+      border: 1px solid var(--border-strong);
+    }
+    button.outline:hover { background: #22222c; opacity: 1; }
+    button.sm { padding: 6px 12px; font-size: 0.78rem; border-radius: 8px; }
+    button.danger {
+      background: rgba(244, 63, 94, 0.12);
+      color: var(--red);
+      border: 1px solid rgba(244, 63, 94, 0.35);
+    }
+    button.danger:hover { background: rgba(244, 63, 94, 0.2); opacity: 1; }
+
+    .row-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .check-row { display: flex; align-items: center; gap: 9px; margin-top: 12px; }
+    .check-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; flex-shrink: 0; }
+    .check-row label { margin: 0; text-transform: none; font-family: inherit; font-size: 0.88rem; color: var(--ink); cursor: pointer; }
+
+    /* Pills & Badges */
+    .status-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font: 600 0.73rem ui-monospace, monospace;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+    .pill.ok { border-color: rgba(16, 185, 129, 0.4); background: rgba(16, 185, 129, 0.1); color: var(--green); }
+    .pill.warn { border-color: rgba(244, 63, 94, 0.4); background: rgba(244, 63, 94, 0.1); color: var(--red); }
+    .pill.amber { border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.1); color: var(--amber); }
+
+    /* Connect Banner */
+    .connect-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding: 18px 20px;
+      border-radius: 12px;
+      border: 1px solid rgba(225, 48, 108, 0.35);
+      background: linear-gradient(135deg, rgba(225, 48, 108, 0.12), rgba(249, 115, 22, 0.06));
+      margin-bottom: 16px;
+    }
+    .connect-banner h3 { font-size: 1.08rem; margin-bottom: 3px; }
+
+    /* Meta URLs Table */
+    .url-list {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .url-row {
+      display: flex;
+      min-width: 0;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: #0b0b0f;
+      border: 1px solid var(--border);
+    }
+    .url-row-info { min-width: 0; }
+    .url-row-label { font-size: 0.7rem; color: var(--amber); font-family: ui-monospace, monospace; text-transform: uppercase; letter-spacing: 0.05em; }
+    .url-row-val { font-size: 0.8rem; font-family: ui-monospace, monospace; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Reel Picker Grid */
+    .reel-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+      gap: 14px;
+      margin-top: 14px;
+    }
+    .reel-card {
+      cursor: pointer;
+      padding: 10px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: #0c0c10;
+      transition: border-color 0.15s, background-color 0.15s;
+    }
+    .reel-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
+    .reel-card.selected { border-color: var(--accent); background: rgba(225, 48, 108, 0.1); box-shadow: 0 0 0 1px var(--accent); }
+    .reel-thumb {
+      display: block;
+      width: 100%;
+      aspect-ratio: 9 / 14;
+      object-fit: cover;
+      border-radius: 8px;
+      background: #18181f;
+      margin-bottom: 8px;
+    }
+    .reel-cap { font-size: 0.8rem; line-height: 1.35; color: var(--ink); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .reel-meta { font: 0.7rem ui-monospace, monospace; color: var(--muted); margin-top: 4px; word-break: break-all; }
+    .reel-link { display: inline-block; margin-top: 4px; color: #fb7185; font-size: 0.75rem; text-decoration: none; }
+    .reel-link:hover { text-decoration: underline; }
+
+    .selected-banner {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      border: 1px solid rgba(225, 48, 108, 0.45);
+      background: rgba(225, 48, 108, 0.08);
+    }
+
+    /* Rules & Logs */
+    .rule-item, .log-item {
+      padding: 14px 16px;
+      margin-top: 10px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: #0c0c10;
+    }
+    .rule-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .kw { font: 800 0.98rem ui-monospace, monospace; color: #fb7185; }
+    .filter-bar { display: flex; gap: 6px; flex-wrap: wrap; }
+    .filter-btn { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); padding: 5px 11px; font-size: 0.76rem; border-radius: 8px; }
+    .filter-btn.active { background: rgba(225, 48, 108, 0.16); color: #fff; border-color: rgba(225, 48, 108, 0.5); }
+
+    /* Login Card */
+    .login-wrap { max-width: 440px; margin: 48px auto; }
+    .login-form { display: flex; gap: 10px; margin-top: 14px; }
+
+    /* Footer */
+    .site-footer {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 20px 18px 40px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    .site-footer a { color: var(--muted); text-decoration: none; }
+    .site-footer a:hover { color: var(--ink); text-decoration: underline; }
+
+    /* Toast */
+    #toast {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      z-index: 90;
+      padding: 10px 16px;
+      border-radius: 10px;
+      background: #18181f;
+      border: 1px solid var(--border-strong);
+      color: var(--ink);
+      font-size: 0.86rem;
+      font-weight: 500;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(-8px);
+      transition: opacity 0.2s, transform 0.2s;
+    }
+    #toast.show { opacity: 1; transform: translateY(0); }
+
+    .hidden { display: none !important; }
+    .divider { margin: 18px 0; border: 0; border-top: 1px solid var(--border); }
+
+    @media (max-width: 820px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .url-list { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (max-width: 520px) {
+      .container { padding: 16px 12px 48px; }
+      .card { padding: 16px; }
+      .topbar-inner { padding: 10px 12px; }
+      .topnav { width: 100%; order: 3; border-top: 1px solid var(--border); padding-top: 8px; justify-content: space-between; }
+      .topnav a { padding: 5px 8px; font-size: 0.8rem; }
+      .login-form { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#sec-setup">
+        <span class="brand-mark">SR</span>
+        <span class="brand-text">
+          <strong>SR KING IG DM</strong>
+          <span>Automation Engine v8</span>
+        </span>
+      </a>
+
+      <nav class="topnav hidden" id="main-nav" aria-label="Dashboard sections">
+        <a href="#sec-setup">Setup</a>
+        <a href="#sec-create">Create Rule</a>
+        <a href="#sec-rules">Rules</a>
+        <a href="#sec-logs">Logs</a>
+      </nav>
+
+      <div class="topbar-right">
+        <span class="live-pill off" id="live-badge"><i></i><span id="live-txt">OFFLINE</span></span>
+        <div id="auth-controls"></div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="login-box" class="card login-wrap">
+      <div class="kicker">Admin Access</div>
+      <h1 class="card-title" style="font-size:1.35rem;">Unlock SR KING Dashboard</h1>
+      <p class="muted" style="margin-top:6px;">Enter your <code>ADMIN_PIN</code> to manage Instagram connection, per-Reel rules, Follow Gate, and live logs.</p>
+      <div class="login-form">
+        <input type="password" id="pin-input" placeholder="Enter PIN" autocomplete="current-password" />
         <button id="login-btn">Unlock</button>
       </div>
-      <p id="login-err" class="muted" style="color:var(--red); margin-top:8px;"></p>
+      <p id="login-err" class="muted" style="color:var(--red); margin:10px 0 0;"></p>
     </section>
 
     <div id="app-panel" class="hidden">
-      <section class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <div class="tag">META WEBHOOK &amp; API STATUS</div>
-          <button id="toggle-settings-btn" class="outline sm">Edit Token / Settings</button>
+      <!-- Live KPI Summary -->
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">Instagram Account</div>
+          <div class="kpi-val" id="kpi-acct" style="font-size:1.15rem;">Not Linked</div>
+          <div class="kpi-sub" id="kpi-acct-sub">Click Connect below</div>
         </div>
-        <div class="connect-box">
-          <div class="connect-title" id="connect-title">Instagram connect nahi hai</div>
-          <div class="muted" id="connect-sub">1 tap mein connect karo - token copy-paste ki zarurat nahi.</div>
-          <button id="connect-btn" class="big">Connect Instagram</button>
-          <div class="mono muted" id="connect-msg" style="margin-top:8px;"></div>
+        <div class="kpi">
+          <div class="kpi-label">Active Rules</div>
+          <div class="kpi-val" id="kpi-rules">0</div>
+          <div class="kpi-sub" id="kpi-rules-sub">0 total saved</div>
         </div>
-        <div class="mono" style="margin-top:8px;">
-          Callback URL: <strong id="cb-url"></strong>
+        <div class="kpi">
+          <div class="kpi-label">DMs &amp; Unlocks</div>
+          <div class="kpi-val" id="kpi-sent">0</div>
+          <div class="kpi-sub">In recent log window</div>
         </div>
-        <div class="muted" style="margin-top:4px; font-size:0.78rem;">
-          Meta Step 3 Webhook fields needed: <strong>comments</strong> + <strong>messages</strong> + <strong>messaging_postbacks</strong>
+        <div class="kpi">
+          <div class="kpi-label">Webhook Security</div>
+          <div class="kpi-val" id="kpi-sec" style="font-size:1.15rem;">OFF</div>
+          <div class="kpi-sub" id="kpi-db">Checking DB...</div>
         </div>
+      </div>
+
+      <!-- Section 1: Setup & Meta URLs -->
+      <section id="sec-setup" class="card">
+        <div class="card-head">
+          <div>
+            <div class="kicker">Connection &amp; Meta Dashboard</div>
+            <h2 class="card-title">Instagram Login &amp; Webhook Setup</h2>
+          </div>
+          <button id="toggle-settings-btn" class="outline sm">API &amp; PIN Settings</button>
+        </div>
+
+        <div class="connect-banner">
+          <div>
+            <h3 id="connect-title">Instagram connect nahi hai</h3>
+            <div class="muted" id="connect-sub">1-click Facebook Login se connect karo — permanent Page token apne aap save ho jayega.</div>
+            <div class="mono muted" id="connect-msg" style="margin-top:6px;"></div>
+          </div>
+          <button id="connect-btn">Connect Instagram</button>
+        </div>
+
+        <div class="kicker" style="margin-top:14px;">Meta App Dashboard URLs (1-Click Copy)</div>
+        <div class="muted" style="font-size:0.82rem;">Meta Step 3 Webhook fields required: <strong>comments</strong> + <strong>messages</strong> + <strong>messaging_postbacks</strong></div>
+        <div class="url-list" id="meta-urls"></div>
+
         <div class="status-row" id="env-status"></div>
 
-        <div id="settings-drawer" class="hidden" style="margin-top:16px; padding-top:16px; border-top:1px solid var(--border);">
-          <div class="tag" style="margin-bottom:10px;">SAVE META CREDENTIALS (NO RE-DEPLOY NEEDED)</div>
+        <div id="settings-drawer" class="hidden">
+          <hr class="divider" />
+          <div class="kicker" style="margin-bottom:10px;">Save Meta Credentials (No Re-Deploy Needed)</div>
           <div class="grid-2">
             <div>
-              <label>IG_ACCESS_TOKEN</label>
-              <input id="s-token" type="password" placeholder="Paste Meta Access Token (leave blank to keep current)" />
+              <label for="s-appid">Meta App ID (App Settings &rarr; Basic)</label>
+              <input id="s-appid" placeholder="Numeric Meta App ID" />
             </div>
             <div>
-              <label>IG_USER_ID</label>
-              <input id="s-uid" placeholder="Numeric Instagram Account ID" />
+              <label for="s-secret">Meta App Secret (OAuth + Webhook Security)</label>
+              <input id="s-secret" type="password" placeholder="Leave blank to keep current secret" />
             </div>
             <div>
-              <label>WEBHOOK_VERIFY_TOKEN</label>
+              <label for="s-token">IG_ACCESS_TOKEN (Manual Override)</label>
+              <input id="s-token" type="password" placeholder="Leave blank to keep current token" />
+            </div>
+            <div>
+              <label for="s-uid">IG_USER_ID</label>
+              <input id="s-uid" placeholder="Numeric Instagram Business Account ID" />
+            </div>
+            <div>
+              <label for="s-verify">WEBHOOK_VERIFY_TOKEN</label>
               <input id="s-verify" placeholder="srking_dm_verify_2026" />
             </div>
             <div>
-              <label>INSTAGRAM API HOST</label>
+              <label for="s-host">Instagram API Host</label>
               <select id="s-host">
-                <option value="graph.facebook.com">graph.facebook.com (Instagram DM via Meta Unified Login)</option>
+                <option value="graph.facebook.com">graph.facebook.com (Facebook Login for Business)</option>
                 <option value="graph.instagram.com">graph.instagram.com (Instagram Direct Login)</option>
               </select>
             </div>
             <div>
-              <label>OWN USERNAME (ANTI-LOOP)</label>
+              <label for="s-own">Own Username (Anti-Loop)</label>
               <input id="s-own" placeholder="srking5306" />
             </div>
             <div>
-              <label>META_APP_SECRET (WEBHOOK SECURITY)</label>
-              <input id="s-secret" type="password" placeholder="App Settings -> Basic -> App Secret (blank = keep)" />
-            </div>
-            <div>
-              <label>META APP ID (AUTO-DETECT HOTA HAI, SIRF ZARURAT PE)</label>
-              <input id="s-appid" placeholder="App settings -> Basic -> App ID" />
-            </div>
-            <div>
-              <label>NEW ADMIN PIN (OPTIONAL)</label>
+              <label for="s-pin">New Admin PIN (Optional)</label>
               <input id="s-pin" type="password" placeholder="Leave blank to keep current PIN" />
             </div>
           </div>
-          <div style="margin-top:12px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <div class="row-actions" style="margin-top:14px;">
             <button id="save-settings-btn">Save Settings</button>
             <span id="settings-msg" class="mono muted"></span>
           </div>
         </div>
       </section>
 
-      <section class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <div class="tag">STEP 1: PICK A REEL (TRIAL + PUBLIC AUTO-LINKED)</div>
+      <!-- Section 2: Create / Edit Rule -->
+      <section id="sec-create" class="card">
+        <div class="card-head">
+          <div>
+            <div class="kicker">Step 1 &amp; Step 2</div>
+            <h2 class="card-title" id="form-title">Create Per-Reel Auto-DM Rule</h2>
+          </div>
           <button id="load-reels-btn" class="sm">Load My Instagram Reels</button>
         </div>
-        <div class="check-row">
+
+        <div class="check-row" style="margin-top:0;">
           <input type="checkbox" id="group-pairs-chk" checked />
-          <label for="group-pairs-chk" style="margin:0; color:var(--muted); text-transform:none; font-family:inherit; font-size:0.84rem;">
-            Auto-link Trial + Public pairs (uses public Reel thumbnail automatically)
+          <label for="group-pairs-chk" style="color:var(--muted); font-size:0.84rem;">
+            Auto-link Trial + Public Reel pairs (prefers public Reel thumbnail automatically)
           </label>
         </div>
+
         <div id="reels-status" class="mono muted" style="margin-top:8px;"></div>
         <div id="reels-grid" class="reel-grid hidden"></div>
 
         <div id="selected-reel-box" class="selected-banner hidden">
           <div>
-            <div class="tag" id="sel-reel-badge">SELECTED REEL</div>
-            <div id="sel-reel-label" style="font-size:0.9rem; margin-top:2px;"></div>
+            <div class="kicker" id="sel-reel-badge" style="margin-bottom:2px;">SELECTED REEL</div>
+            <div id="sel-reel-label" style="font-size:0.9rem; font-weight:600;"></div>
             <div id="sel-reel-id" class="mono muted"></div>
           </div>
-          <button id="clear-reel-btn" class="outline sm">Change</button>
+          <button id="clear-reel-btn" class="outline sm">Change Reel</button>
         </div>
 
-        <div style="margin-top:16px; padding-top:16px; border-top:1px solid var(--border);">
-          <div class="tag" id="form-title">STEP 2: SET KEYWORD, FOLLOW CHECK &amp; AUTO-DM</div>
-          <input type="hidden" id="edit-rule-id" value="" />
-          <div class="grid-2" style="margin-top:12px;">
-            <div>
-              <label>Specific Reel Media ID(s)</label>
-              <input id="r-media" placeholder="Click a Reel above (Trial+Public auto-linked)" />
-            </div>
-            <div>
-              <label>Trigger Keyword(s) (comma separated)</label>
-              <input id="r-kw" placeholder="APK, OPENCODE, LINK" />
-            </div>
+        <hr class="divider" />
+        <input type="hidden" id="edit-rule-id" value="" />
+        <div class="grid-2">
+          <div>
+            <label for="r-media">Specific Reel Media ID(s)</label>
+            <input id="r-media" placeholder="Click a Reel above or paste Media ID" />
           </div>
-
-          <div class="check-row">
-            <input type="checkbox" id="r-req-follow" checked />
-            <label for="r-req-follow" style="margin:0; color:var(--ink); text-transform:none; font-family:inherit; font-size:0.86rem;">
-              <strong>Require Follow to Unlock DM</strong> (Checks real follow status before sending link)
-            </label>
+          <div>
+            <label for="r-kw">Trigger Keyword(s) — comma separated</label>
+            <input id="r-kw" placeholder="APK, LINK, CODE" />
           </div>
-          <div id="follow-prompt-box" style="margin-top:10px;">
-            <label>Follow-Gate Message (Optional — leave blank for default Hinglish prompt)</label>
-            <input id="r-follow-prompt" placeholder="Hey! Link unlock karne ke liye pehle @srking5306 ko Follow karo, phir neeche button dabao." />
-          </div>
-
-          <div style="margin-top:12px;">
-            <label>Final Unlocked Auto-DM Message (Sent after Follow Check passes)</label>
-            <textarea id="r-dm" placeholder="Here is the direct guide & commands: https://srkings.in"></textarea>
-          </div>
-          <div style="margin-top:12px;">
-            <label>Public Comment Reply (Optional, e.g. Check your DM!)</label>
-            <input id="r-pub" placeholder="Check your DM!" />
-          </div>
-          <div class="check-row">
-            <input type="checkbox" id="r-all-reels" />
-            <label for="r-all-reels" style="margin:0; color:var(--muted); text-transform:none; font-family:inherit; font-size:0.82rem;">
-              Fallback mode: apply to ALL Reels (*) — keep unchecked for strict per-Reel isolation
-            </label>
-          </div>
-          <div style="margin-top:14px; display:flex; gap:10px; flex-wrap:wrap;">
-            <button id="add-rule-btn">Save Per-Reel Rule</button>
-            <button id="cancel-edit-btn" class="outline hidden">Cancel Edit</button>
-            <button id="sim-btn" class="outline">Test Simulate</button>
-          </div>
-          <div id="sim-out" class="mono muted" style="margin-top:10px;"></div>
         </div>
+
+        <div class="check-row">
+          <input type="checkbox" id="r-req-follow" checked />
+          <label for="r-req-follow"><strong>Require Follow to Unlock DM</strong> (Verifies live follow status before sending link)</label>
+        </div>
+
+        <div id="follow-prompt-box" style="margin-top:12px;">
+          <label for="r-follow-prompt">Follow-Gate Message (Optional — blank uses default Hinglish prompt)</label>
+          <input id="r-follow-prompt" placeholder="Hey! Link unlock karne ke liye pehle @srking5306 ko Follow karo, phir neeche button dabao." />
+        </div>
+
+        <div style="margin-top:12px;">
+          <label for="r-dm">Final Unlocked Auto-DM Message</label>
+          <textarea id="r-dm" placeholder="Here is your direct link: https://srkings.in"></textarea>
+        </div>
+
+        <div style="margin-top:12px;">
+          <label for="r-pub">Public Comment Reply (Optional)</label>
+          <input id="r-pub" placeholder="Check your DM!" />
+        </div>
+
+        <div class="check-row">
+          <input type="checkbox" id="r-all-reels" />
+          <label for="r-all-reels" style="color:var(--muted); font-size:0.84rem;">
+            Fallback mode: apply to ALL Reels (*) — keep unchecked for strict per-Reel isolation
+          </label>
+        </div>
+
+        <div class="row-actions" style="margin-top:16px;">
+          <button id="add-rule-btn">Save Per-Reel Rule</button>
+          <button id="cancel-edit-btn" class="outline hidden">Cancel Edit</button>
+          <button id="sim-btn" class="outline">Test Comment</button>
+          <button id="sim-follow-ok-btn" class="outline sm">Test Follow: YES</button>
+          <button id="sim-follow-no-btn" class="outline sm">Test Follow: NO</button>
+        </div>
+        <div id="sim-out" class="mono muted" style="margin-top:10px;"></div>
       </section>
 
-      <section class="card">
-        <div class="tag">SAVED PER-REEL RULES</div>
+      <!-- Section 3: Saved Rules -->
+      <section id="sec-rules" class="card">
+        <div class="card-head">
+          <div>
+            <div class="kicker">Automation Rules</div>
+            <h2 class="card-title">Saved Per-Reel Rules</h2>
+          </div>
+          <span class="pill" id="rules-count-pill">0 rules</span>
+        </div>
         <div id="rules-list"></div>
       </section>
 
-      <section class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <div class="tag">LIVE WEBHOOK ACTIVITY LOG</div>
-          <button id="refresh-btn" class="outline sm">Refresh</button>
+      <!-- Section 4: Live Logs -->
+      <section id="sec-logs" class="card">
+        <div class="card-head">
+          <div>
+            <div class="kicker">Real-Time Monitor</div>
+            <h2 class="card-title">Webhook Activity Log</h2>
+          </div>
+          <div class="row-actions">
+            <div class="filter-bar" id="log-filters">
+              <button class="filter-btn active" data-f="all">All</button>
+              <button class="filter-btn" data-f="good">DMs &amp; Unlocks</button>
+              <button class="filter-btn" data-f="err">Errors</button>
+              <button class="filter-btn" data-f="sim">Simulated</button>
+            </div>
+            <button id="refresh-btn" class="outline sm">Refresh</button>
+          </div>
         </div>
         <div id="logs-list"></div>
       </section>
     </div>
-  </div>
+  </main>
 
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-  <script>
-    (function () {
-      try {
-        if (!window.THREE) return;
-        var cv = document.getElementById('bg3d');
-        var R = new THREE.WebGLRenderer({ canvas: cv, antialias: true, alpha: true });
-        R.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-        var S = new THREE.Scene();
-        S.fog = new THREE.FogExp2(0x07060d, 0.04);
-        var C = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
-        C.position.z = 9;
-        var knot = new THREE.Mesh(new THREE.TorusKnotGeometry(1.7, 0.5, 240, 36),
-          new THREE.MeshPhysicalMaterial({ color: 0xb06cff, metalness: 0.55, roughness: 0.16, clearcoat: 1, clearcoatRoughness: 0.06 }));
-        knot.position.set(4.2, 0.6, -3);
-        S.add(knot);
-        var ico = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1),
-          new THREE.MeshPhysicalMaterial({ color: 0xff5a8f, metalness: 0.35, roughness: 0.14, clearcoat: 1, flatShading: true }));
-        ico.position.set(-5, -2, -4);
-        S.add(ico);
-        var ring = new THREE.Mesh(new THREE.TorusGeometry(1.2, 0.14, 24, 120),
-          new THREE.MeshPhysicalMaterial({ color: 0xfb923c, metalness: 0.7, roughness: 0.2, clearcoat: 1 }));
-        ring.position.set(-3.5, 3, -5);
-        S.add(ring);
-        S.add(new THREE.AmbientLight(0x6a5a9a, 0.55));
-        var l1 = new THREE.PointLight(0xff3d9a, 2.2, 40); l1.position.set(6, 4, 6); S.add(l1);
-        var l2 = new THREE.PointLight(0x4f8bff, 2.0, 40); l2.position.set(-7, -3, 5); S.add(l2);
-        var l3 = new THREE.PointLight(0xffb36b, 1.6, 40); l3.position.set(0, 6, 2); S.add(l3);
-        var N = 380, pos = new Float32Array(N * 3), i;
-        for (i = 0; i < N; i++) { pos[i*3] = (Math.random()-.5)*30; pos[i*3+1] = (Math.random()-.5)*20; pos[i*3+2] = (Math.random()-.5)*20 - 4; }
-        var g = new THREE.BufferGeometry();
-        g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-        var pts = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xd8c8ff, size: 0.05, transparent: true, opacity: 0.8 }));
-        S.add(pts);
-        var mx = 0, my = 0, sy = 0;
-        window.addEventListener('pointermove', function (e) { mx = e.clientX / innerWidth - .5; my = e.clientY / innerHeight - .5; });
-        window.addEventListener('scroll', function () { sy = window.scrollY / Math.max(1, document.body.scrollHeight); });
-        function size() { R.setSize(innerWidth, innerHeight, false); C.aspect = innerWidth / innerHeight; C.updateProjectionMatrix(); }
-        window.addEventListener('resize', size); size();
-        var reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
-        function tick(t) {
-          t *= 0.001;
-          knot.rotation.x = t * 0.25; knot.rotation.y = t * 0.35;
-          ico.rotation.x = t * 0.3; ico.rotation.y = -t * 0.22; ico.position.y = -2 + Math.sin(t) * 0.35;
-          ring.rotation.x = t * 0.5; ring.rotation.y = t * 0.2;
-          pts.rotation.y = t * 0.012;
-          C.position.x += (mx * 1.6 - C.position.x) * 0.05;
-          C.position.y += (-my * 1.1 - sy * 3 - C.position.y) * 0.05;
-          C.lookAt(0, -sy * 2, 0);
-          R.render(S, C);
-          if (!reduce && !document.hidden) requestAnimationFrame(tick); else if (!reduce) setTimeout(function () { requestAnimationFrame(tick); }, 500);
-        }
-        requestAnimationFrame(tick);
-      } catch (e) { /* background is optional */ }
-    })();
+  <footer class="site-footer">
+    <span>SR KING IG Comment-to-DM Engine v8</span>
+    <div class="row-actions">
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/terms">Terms of Service</a>
+      <a href="/data-deletion">Data Deletion</a>
+      <a href="/health" target="_blank" rel="noopener">Health JSON</a>
+    </div>
+  </footer>
 
-    // 3D tilt on reel / rule cards
-    (function () {
-      if (!window.matchMedia || !matchMedia('(hover: hover)').matches) return;
-      var cur = null;
-      document.addEventListener('mousemove', function (e) {
-        var el = e.target.closest ? e.target.closest('.reel-card, .rule-item') : null;
-        if (cur && cur !== el) cur.style.transform = '';
-        cur = el;
-        if (!el) return;
-        var r = el.getBoundingClientRect();
-        var x = (e.clientX - r.left) / r.width - .5, y = (e.clientY - r.top) / r.height - .5;
-        el.style.transform = 'perspective(700px) rotateX(' + (-y * 9).toFixed(2) + 'deg) rotateY(' + (x * 11).toFixed(2) + 'deg) translateZ(10px)';
-      });
-      document.addEventListener('mouseleave', function () { if (cur) cur.style.transform = ''; });
-    })();
-  </script>
   <script>
     let PIN = sessionStorage.getItem('srk_igdm_pin') || '';
     let selectedReel = { id: '', label: '', thumb: '', permalink: '', pair_count: 1 };
     let cachedRules = [];
+    let cachedLogs = [];
+    let logFilter = 'all';
+    let lastSimRuleId = null;
 
     const loginBox = document.getElementById('login-box');
     const appPanel = document.getElementById('app-panel');
-    document.getElementById('cb-url').textContent = 'https://' + window.location.host + '/webhook';
+    const mainNav = document.getElementById('main-nav');
 
     function esc(s) {
       return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
+    function safeUrl(u) {
+      return /^https?:\/\//i.test(String(u || '').trim()) ? String(u).trim() : '';
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    async function copyText(txt, label) {
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast('Copied ' + label);
+      } catch (e) {
+        const ta = document.createElement('textarea');
+        ta.value = txt;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        showToast('Copied ' + label);
+      }
+    }
+    window.copyText = copyText;
 
     async function api(path, opts = {}) {
       const headers = Object.assign({ 'Content-Type': 'application/json', 'X-Admin-Pin': PIN }, opts.headers || {});
@@ -1151,6 +1697,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Request failed');
       return data;
+    }
+
+    function renderMetaUrls(base) {
+      const origin = (base || window.location.origin).replace(/\/$/, '');
+      const items = [
+        ['Valid OAuth Redirect URI', origin + '/auth/callback'],
+        ['Webhook Callback URL', origin + '/webhook'],
+        ['Privacy Policy URL', origin + '/privacy'],
+        ['Terms of Service URL', origin + '/terms'],
+        ['Data Deletion URL', origin + '/data-deletion'],
+        ['Deauthorize Callback URL', origin + '/auth/deauthorize'],
+      ];
+      document.getElementById('meta-urls').innerHTML = items.map(([label, url]) => `
+        <div class="url-row">
+          <div class="url-row-info">
+            <div class="url-row-label">${esc(label)}</div>
+            <div class="url-row-val" title="${esc(url)}">${esc(url)}</div>
+          </div>
+          <button class="outline sm" type="button" data-copy-url="${esc(url)}" data-copy-label="${esc(label)}">Copy</button>
+        </div>
+      `).join('');
     }
 
     function setSelectedReel(id, label, thumb = '', permalink = '', pairCount = 1) {
@@ -1173,31 +1740,71 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
     }
 
+    function renderLogs() {
+      const logsEl = document.getElementById('logs-list');
+      const goodSet = new Set(['DM_SENT', 'DM_UNLOCKED', 'FOLLOW_GATE_SENT', 'CONNECTED', 'TOKEN_REFRESHED']);
+      const simSet = new Set(['SIMULATED', 'SIMULATED_UNLOCKED', 'SIMULATED_NOT_FOLLOWING']);
+      const errSet = new Set(['DM_ERROR', 'WEBHOOK_ERROR', 'VERIFY_ERROR', 'CONFIG_MISSING', 'TOKEN_REFRESH_FAILED']);
+      const filtered = cachedLogs.filter(l => {
+        if (logFilter === 'good') return goodSet.has(l.status);
+        if (logFilter === 'sim') return simSet.has(l.status);
+        if (logFilter === 'err') return errSet.has(l.status);
+        return true;
+      });
+      logsEl.innerHTML = filtered.length ? filtered.map(l => {
+        const cls = (goodSet.has(l.status) || simSet.has(l.status) || l.status === 'WEBHOOK_RAW') ? 'ok' : (l.status === 'NOT_FOLLOWING' ? 'amber' : 'warn');
+        return `
+        <div class="log-item">
+          <div class="rule-head">
+            <span class="mono"><strong>@${esc(l.username)}</strong>${l.comment_text ? ': "' + esc(l.comment_text) + '"' : ''}</span>
+            <span class="pill ${cls}">${esc(l.status)}</span>
+          </div>
+          <div class="mono muted" style="margin-top:6px;">${esc(l.created_at)} | Reel: ${esc(l.media_id || '-')} | KW: ${esc(l.matched_keyword)} | ${esc(l.detail)}</div>
+        </div>
+      `;
+      }).join('') : '<p class="muted" style="margin:10px 0 0;">No matching webhook events yet.</p>';
+    }
+
+    function renderConnect(env) {
+      const ok = env.token_set && env.user_id_set;
+      document.getElementById('connect-title').textContent = ok ? ('Connected: @' + (env.own_username || env.user_id)) : 'Instagram connect nahi hai';
+      document.getElementById('connect-sub').textContent = ok
+        ? (env.token_kind === 'page' ? 'Permanent Page token active — automation ready hai.' : 'Manual token active — permanent Page token ke liye Reconnect dabao.')
+        : '1-click Facebook Login se connect karo — token copy-paste ki zarurat nahi.';
+      document.getElementById('connect-btn').textContent = ok ? 'Reconnect Instagram' : 'Connect Instagram';
+      window._redirectUri = env.redirect_uri || '';
+
+      document.getElementById('kpi-acct').textContent = ok ? '@' + (env.own_username || env.user_id) : 'Not Linked';
+      document.getElementById('kpi-acct').style.color = ok ? 'var(--green)' : 'var(--amber)';
+      document.getElementById('kpi-acct-sub').textContent = ok ? (env.token_kind === 'page' ? 'Permanent Page Token' : env.graph_host) : 'Connect in Setup below';
+      document.getElementById('kpi-sec').textContent = env.signature_check ? 'HMAC ON' : 'OFF';
+      document.getElementById('kpi-sec').style.color = env.signature_check ? 'var(--green)' : 'var(--amber)';
+      document.getElementById('kpi-db').textContent = env.persistent_db ? 'Persistent SQLite' : 'Temporary DB';
+    }
+
     async function loadState(live = false) {
       const data = await api('/api/state');
       cachedRules = data.rules || [];
+      cachedLogs = data.logs || [];
       loginBox.classList.add('hidden');
       appPanel.classList.remove('hidden');
+      mainNav.classList.remove('hidden');
       setLive(true);
-      document.getElementById('auth-controls').innerHTML = '<button class="outline sm" id="logout-btn">Lock</button>';
-      document.getElementById('logout-btn').onclick = () => {
-        sessionStorage.removeItem('srk_igdm_pin');
-        PIN = '';
-        location.reload();
-      };
+
+      if (!document.getElementById('logout-btn')) {
+        document.getElementById('auth-controls').innerHTML = '<button class="outline sm" id="logout-btn">Lock</button>';
+        document.getElementById('logout-btn').onclick = () => {
+          sessionStorage.removeItem('srk_igdm_pin');
+          PIN = '';
+          location.reload();
+        };
+      }
 
       const env = data.env;
-      document.getElementById('env-status').innerHTML = `
-        <span class="pill ${env.token_set ? 'ok' : 'warn'}">IG_ACCESS_TOKEN: ${env.token_set ? 'SET' : 'MISSING'}</span>
-        <span class="pill ${env.user_id_set ? 'ok' : 'warn'}">IG_USER_ID: ${env.user_id_set ? 'SET (' + esc(env.user_id) + ')' : 'MISSING'}</span>
-        <span class="pill ok">VERIFY_TOKEN: ${esc(env.verify_token)}</span>
-        <span class="pill ok">IG API: ${esc(env.graph_host)}</span>
-        <span class="pill ${env.signature_check ? 'ok' : 'warn'}">SIGNATURE CHECK: ${env.signature_check ? 'ON' : 'OFF (set META_APP_SECRET)'}</span>
-        <span class="pill ${env.persistent_db ? 'ok' : 'warn'}">DB: ${env.persistent_db ? 'PERSISTENT' : 'TEMPORARY - rules lost on restart'}</span>
-      `;
-
       renderConnect(env);
       if (!live) {
+        const baseFromRedirect = (env.redirect_uri || '').replace(/\/auth\/callback$/, '');
+        renderMetaUrls(baseFromRedirect || window.location.origin);
         document.getElementById('s-appid').value = env.app_id || '';
         document.getElementById('s-uid').value = env.user_id || '';
         document.getElementById('s-verify').value = env.verify_token || '';
@@ -1205,56 +1812,66 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('s-own').value = env.own_username || 'srking5306';
       }
 
-      const rulesEl = document.getElementById('rules-list');
-      if (!live) rulesEl.innerHTML = cachedRules.length ? cachedRules.map(r => {
-        const idCount = r.media_id === '*' ? 0 : r.media_id.split(',').filter(Boolean).length;
-        const badgeText = r.media_id === '*' ? 'ALL REELS (*)' : (idCount > 1 ? `${idCount} REELS LINKED` : 'REEL: ' + esc(r.media_id));
-        return `
-        <div class="rule-item" style="opacity:${r.enabled ? '1' : '0.55'};">
-          <div class="rule-head">
-            <div class="row-actions">
-              <span class="kw">${esc(r.keyword)}</span>
-              <span class="pill ${r.media_id === '*' ? 'warn' : 'ok'}" style="font-size:0.72rem;">${badgeText}</span>
-              <span class="pill ${r.require_follow ? 'brass-pill' : ''}" style="font-size:0.72rem;">${r.require_follow ? 'FOLLOW CHECK ON' : 'DIRECT DM'}</span>
-            </div>
-            <div class="row-actions">
-              <button class="outline sm" onclick="toggleRule(${r.id}, ${r.enabled ? 0 : 1})">${r.enabled ? 'Pause' : 'Enable'}</button>
-              <button class="outline sm" onclick="editRule(${r.id})">Edit</button>
-              <button class="danger" onclick="delRule(${r.id})">Delete</button>
-            </div>
-          </div>
-          ${r.media_label ? `<div class="muted" style="margin-top:6px;"><strong>Reel:</strong> ${esc(r.media_label)}</div>` : ''}
-          <div style="margin-top:6px;"><strong>Unlocked DM:</strong> ${esc(r.dm_text)}</div>
-          ${r.public_reply ? `<div class="muted" style="margin-top:4px;"><strong>Public Reply:</strong> ${esc(r.public_reply)}</div>` : ''}
-        </div>
+      document.getElementById('env-status').innerHTML = `
+        <span class="pill ${env.token_set ? 'ok' : 'warn'}">TOKEN: ${env.token_set ? 'SET' : 'MISSING'}</span>
+        <span class="pill ${env.user_id_set ? 'ok' : 'warn'}">IG_USER_ID: ${env.user_id_set ? esc(env.user_id) : 'MISSING'}</span>
+        <span class="pill ok">VERIFY: ${esc(env.verify_token)}</span>
+        <span class="pill ok">HOST: ${esc(env.graph_host)}</span>
+        <span class="pill ${env.signature_check ? 'ok' : 'amber'}">HMAC SIG: ${env.signature_check ? 'ON' : 'OFF'}</span>
+        <span class="pill ${env.persistent_db ? 'ok' : 'warn'}">DB: ${env.persistent_db ? 'PERSISTENT' : 'TEMP'}</span>
       `;
-      }).join('') : '<p class="muted">No rules yet. Click "Load My Instagram Reels" above to attach a rule to a specific Reel.</p>';
 
-      const logsEl = document.getElementById('logs-list');
-      const sig = JSON.stringify(data.logs.map(l => l.id));
-      const changed = sig !== window._logSig;
-      window._logSig = sig;
-      if (changed) logsEl.innerHTML = data.logs.length ? data.logs.map(l => {
-        const good = ['DM_SENT', 'DM_UNLOCKED', 'FOLLOW_GATE_SENT', 'SIMULATED', 'SIMULATED_UNLOCKED', 'WEBHOOK_RAW'].includes(l.status);
-        return `
-        <div class="log-item">
-          <div class="rule-head">
-            <span class="mono"><strong>@${esc(l.username)}</strong>: "${esc(l.comment_text)}"</span>
-            <span class="pill ${good ? 'ok' : 'warn'}">${esc(l.status)}</span>
+      const activeRules = cachedRules.filter(r => r.enabled).length;
+      document.getElementById('kpi-rules').textContent = String(activeRules);
+      document.getElementById('kpi-rules-sub').textContent = `${cachedRules.length} total saved`;
+      document.getElementById('rules-count-pill').textContent = `${cachedRules.length} rule${cachedRules.length === 1 ? '' : 's'}`;
+      const sentCount = cachedLogs.filter(l => ['DM_SENT', 'DM_UNLOCKED', 'FOLLOW_GATE_SENT'].includes(l.status)).length;
+      document.getElementById('kpi-sent').textContent = String(sentCount);
+
+      if (!live) {
+        const rulesEl = document.getElementById('rules-list');
+        rulesEl.innerHTML = cachedRules.length ? cachedRules.map(r => {
+          const idCount = r.media_id === '*' ? 0 : r.media_id.split(',').filter(Boolean).length;
+          const badgeText = r.media_id === '*' ? 'ALL REELS (*)' : (idCount > 1 ? `${idCount} REELS LINKED` : 'REEL: ' + esc(r.media_id));
+          return `
+          <div class="rule-item" style="opacity:${r.enabled ? '1' : '0.55'};">
+            <div class="rule-head">
+              <div class="row-actions">
+                <span class="kw">${esc(r.keyword)}</span>
+                <span class="pill ${r.media_id === '*' ? 'warn' : 'ok'}">${badgeText}</span>
+                <span class="pill ${r.require_follow ? 'amber' : ''}">${r.require_follow ? 'FOLLOW GATE ON' : 'DIRECT DM'}</span>
+              </div>
+              <div class="row-actions">
+                <button class="outline sm" onclick="toggleRule(${r.id}, ${r.enabled ? 0 : 1})">${r.enabled ? 'Pause' : 'Enable'}</button>
+                <button class="outline sm" onclick="editRule(${r.id})">Edit</button>
+                <button class="danger sm" onclick="delRule(${r.id})">Delete</button>
+              </div>
+            </div>
+            ${r.media_label ? `<div class="muted" style="margin-top:8px;"><strong>Reel:</strong> ${esc(r.media_label)}</div>` : ''}
+            <div style="margin-top:6px; font-size:0.9rem;"><strong>Unlocked DM:</strong> ${esc(r.dm_text)}</div>
+            ${r.public_reply ? `<div class="muted" style="margin-top:4px;"><strong>Public Reply:</strong> ${esc(r.public_reply)}</div>` : ''}
           </div>
-          <div class="mono muted" style="margin-top:4px;">${esc(l.created_at)} | Reel: ${esc(l.media_id || '-')} | KW: ${esc(l.matched_keyword)} | ${esc(l.detail)}</div>
-        </div>
-      `;
-      }).join('') : '<p class="muted">No webhook events yet.</p>';
+        `;
+        }).join('') : '<p class="muted" style="margin:10px 0 0;">No rules yet. Click "Load My Instagram Reels" above to attach a rule to a specific Reel.</p>';
+      }
+
+      const sig = JSON.stringify(cachedLogs.map(l => l.id));
+      if (sig !== window._logSig) {
+        window._logSig = sig;
+        renderLogs();
+      }
     }
 
     window.delRule = async (id) => {
+      if (!confirm('Delete Rule #' + id + '?')) return;
       await api('/api/rules/' + id, { method: 'DELETE' });
+      showToast('Rule deleted');
       loadState();
     };
 
     window.toggleRule = async (id, enabled) => {
       await api('/api/rules/' + id, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+      showToast(enabled ? 'Rule enabled' : 'Rule paused');
       loadState();
     };
 
@@ -1262,7 +1879,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const r = cachedRules.find(x => x.id === id);
       if (!r) return;
       document.getElementById('edit-rule-id').value = String(r.id);
-      document.getElementById('form-title').textContent = 'EDITING RULE #' + r.id;
+      document.getElementById('form-title').textContent = 'Editing Rule #' + r.id;
       document.getElementById('add-rule-btn').textContent = 'Update Rule';
       document.getElementById('cancel-edit-btn').classList.remove('hidden');
       document.getElementById('r-kw').value = r.keyword;
@@ -1272,12 +1889,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('r-follow-prompt').value = r.follow_prompt || '';
       document.getElementById('follow-prompt-box').classList.toggle('hidden', !r.require_follow);
       setSelectedReel(r.media_id, r.media_label || '', r.media_thumb || '', r.media_permalink || '');
-      window.scrollTo({ top: 180, behavior: 'smooth' });
+      document.getElementById('sec-create').scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
 
     function resetRuleForm() {
       document.getElementById('edit-rule-id').value = '';
-      document.getElementById('form-title').textContent = 'STEP 2: SET KEYWORD, FOLLOW CHECK & AUTO-DM';
+      document.getElementById('form-title').textContent = 'Create Per-Reel Auto-DM Rule';
       document.getElementById('add-rule-btn').textContent = 'Save Per-Reel Rule';
       document.getElementById('cancel-edit-btn').classList.add('hidden');
       document.getElementById('r-kw').value = '';
@@ -1290,19 +1907,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     document.getElementById('cancel-edit-btn').onclick = resetRuleForm;
     document.getElementById('clear-reel-btn').onclick = () => setSelectedReel('', '');
-
     document.getElementById('r-req-follow').onchange = (e) => {
       document.getElementById('follow-prompt-box').classList.toggle('hidden', !e.target.checked);
     };
-
     document.getElementById('r-all-reels').onchange = (e) => {
       if (e.target.checked) setSelectedReel('*', 'All Reels Fallback');
       else setSelectedReel('', '');
     };
-
     document.getElementById('toggle-settings-btn').onclick = () => {
       document.getElementById('settings-drawer').classList.toggle('hidden');
     };
+
+    document.getElementById('meta-urls').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-copy-url]');
+      if (btn) copyText(btn.dataset.copyUrl, btn.dataset.copyLabel || 'URL');
+    });
+
+    document.getElementById('log-filters').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-f]');
+      if (!btn) return;
+      logFilter = btn.dataset.f;
+      document.querySelectorAll('#log-filters .filter-btn').forEach(b => b.classList.toggle('active', b === btn));
+      renderLogs();
+    });
 
     document.getElementById('save-settings-btn').onclick = async () => {
       const msg = document.getElementById('settings-msg');
@@ -1330,7 +1957,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         document.getElementById('s-token').value = '';
         document.getElementById('s-secret').value = '';
-        msg.textContent = 'Saved! Click "Load My Instagram Reels".';
+        msg.textContent = 'Saved!';
+        showToast('Settings saved');
         await loadState();
       } catch (e) {
         msg.textContent = 'Error: ' + e.message;
@@ -1349,23 +1977,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           grid.classList.add('hidden');
           return;
         }
-        st.textContent = `Loaded ${res.items.length} Reel group(s). Tap one to select:`;
+        st.textContent = `Loaded ${res.items.length} Reel(s). Click one to select:`;
         grid.classList.remove('hidden');
         window._reelItems = res.items;
-        grid.innerHTML = res.items.map((m, idx) => `
+        grid.innerHTML = res.items.map((m, idx) => {
+          const pl = safeUrl(m.permalink);
+          const th = safeUrl(m.thumb);
+          return `
           <div class="reel-card ${selectedReel.id === m.id ? 'selected' : ''}" data-id="${esc(m.id)}" data-idx="${idx}">
-            ${m.pair_count > 1 ? `<div class="pair-badge">${m.pair_count} LINKED (TRIAL + PUBLIC)</div>` : ''}
-            ${m.thumb ? `<img class="reel-thumb" src="${esc(m.thumb)}" loading="lazy" alt="" />` : '<div class="reel-thumb"></div>'}
-            <div class="reel-meta">${esc(m.timestamp)} | ${m.like_count || 0} likes</div>
+            ${m.pair_count > 1 ? `<div class="pill amber" style="margin-bottom:6px;font-size:0.66rem;">${m.pair_count} LINKED (TRIAL + PUBLIC)</div>` : ''}
+            ${th ? `<img class="reel-thumb" src="${esc(th)}" loading="lazy" alt="" />` : '<div class="reel-thumb"></div>'}
+            <div class="reel-meta">${esc(m.timestamp)} &bull; ${m.like_count || 0} likes</div>
             <div class="reel-cap">${esc(m.caption || '(No caption)')}</div>
-            ${m.permalink ? `<a class="reel-link" href="${esc(m.permalink)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">Open Reel ↗</a>` : ''}
+            ${pl ? `<a class="reel-link" href="${esc(pl)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">Open Reel &nearr;</a>` : ''}
             <div class="reel-meta">ID: ${esc(m.id)}</div>
-          </div>
-        `).join('');
+          </div>`;
+        }).join('');
         grid.querySelectorAll('.reel-card').forEach(el => {
           el.addEventListener('click', () => {
             const m = window._reelItems[Number(el.dataset.idx)];
             setSelectedReel(m.id, m.caption || m.media_type || '', m.thumb || '', m.permalink || '', m.pair_count || 1);
+            showToast('Reel selected');
           });
         });
       } catch (e) {
@@ -1379,20 +2011,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!document.getElementById('reels-grid').classList.contains('hidden')) loadReels();
     };
 
-    window.selectReelCard = (id, label, thumb, permalink, pairCount) => {
-      setSelectedReel(id, label, thumb, permalink, pairCount);
-    };
-
-    document.getElementById('login-btn').onclick = async () => {
+    async function doLogin() {
       PIN = document.getElementById('pin-input').value.trim();
       try {
         await loadState();
         sessionStorage.setItem('srk_igdm_pin', PIN);
         document.getElementById('login-err').textContent = '';
+        showToast('Dashboard unlocked');
       } catch (e) {
-        document.getElementById('login-err').textContent = 'Invalid PIN.';
+        document.getElementById('login-err').textContent = 'Invalid PIN. Try again.';
       }
-    };
+    }
+    document.getElementById('login-btn').onclick = doLogin;
+    document.getElementById('pin-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') doLogin();
+    });
 
     document.getElementById('add-rule-btn').onclick = async () => {
       const editId = document.getElementById('edit-rule-id').value.trim();
@@ -1402,8 +2035,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const public_reply = document.getElementById('r-pub').value.trim();
       const require_follow = document.getElementById('r-req-follow').checked ? 1 : 0;
       const follow_prompt = document.getElementById('r-follow-prompt').value.trim();
-      if (!media_id) return alert('Pick a specific Reel first (or paste its Media ID).');
-      if (!keyword || !dm_text) return alert('Keyword and DM message are required.');
+      if (!media_id) { showToast('Select a Reel or enter a Media ID first'); return; }
+      if (!keyword || !dm_text) { showToast('Keyword and DM message are required'); return; }
 
       const body = {
         keyword,
@@ -1416,84 +2049,81 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         require_follow,
         follow_prompt,
       };
-      if (editId) {
-        await api('/api/rules/' + editId, { method: 'PATCH', body: JSON.stringify(body) });
-      } else {
-        await api('/api/rules', { method: 'POST', body: JSON.stringify(body) });
+      try {
+        if (editId) {
+          await api('/api/rules/' + editId, { method: 'PATCH', body: JSON.stringify(body) });
+          showToast('Rule updated');
+        } else {
+          await api('/api/rules', { method: 'POST', body: JSON.stringify(body) });
+          showToast('Rule saved');
+        }
+        resetRuleForm();
+        loadState();
+      } catch (e) {
+        showToast('Error: ' + e.message);
       }
-      resetRuleForm();
-      loadState();
     };
 
     document.getElementById('sim-btn').onclick = async () => {
       const kw = document.getElementById('r-kw').value.trim().split(',')[0].trim() || 'APK';
       const firstMediaId = (document.getElementById('r-media').value.trim().split(',')[0] || '').trim() || 'test_reel_1';
-      const res = await api('/api/simulate', { method: 'POST', body: JSON.stringify({ username: 'viewer_demo', text: kw, media_id: firstMediaId }) });
-      document.getElementById('sim-out').textContent = 'Simulation Result: ' + JSON.stringify(res);
-      loadState();
+      try {
+        const res = await api('/api/simulate', { method: 'POST', body: JSON.stringify({ username: 'viewer_demo', text: kw, media_id: firstMediaId }) });
+        if (res.rule_id) lastSimRuleId = res.rule_id;
+        document.getElementById('sim-out').textContent = 'Comment Simulation: ' + JSON.stringify(res);
+        loadState();
+      } catch (e) {
+        document.getElementById('sim-out').textContent = 'Error: ' + e.message;
+      }
     };
 
-    document.getElementById('refresh-btn').onclick = () => loadState();
-
-    function renderConnect(env) {
-      const ok = env.token_set && env.user_id_set;
-      document.getElementById('connect-title').textContent = ok ? ('Connected: @' + (env.own_username || env.user_id)) : 'Instagram connect nahi hai';
-      document.getElementById('connect-sub').textContent = ok
-        ? (env.token_kind === 'page' ? 'Permanent Page token - ab kuch karne ki zarurat nahi.'
-           : 'Purana manual token hai - Reconnect dabao, sahi token apne aap ban jayega.')
-        : 'Ek tap: Facebook login -> Allow -> done. Token copy-paste nahi.';
-      document.getElementById('connect-btn').textContent = ok ? 'Reconnect Instagram' : 'Connect Instagram';
-      window._redirectUri = env.redirect_uri || '';
+    async function runFollowSim(follows) {
+      const rid = lastSimRuleId || (cachedRules[0] && cachedRules[0].id);
+      if (!rid) { showToast('Save a rule first to simulate Follow Check'); return; }
+      try {
+        const res = await api('/api/simulate/follow', { method: 'POST', body: JSON.stringify({ rule_id: rid, follows }) });
+        document.getElementById('sim-out').textContent = 'Follow Verify Simulation: ' + JSON.stringify(res);
+        loadState();
+      } catch (e) {
+        document.getElementById('sim-out').textContent = 'Error: ' + e.message;
+      }
     }
+    document.getElementById('sim-follow-ok-btn').onclick = () => runFollowSim(true);
+    document.getElementById('sim-follow-no-btn').onclick = () => runFollowSim(false);
+
+    document.getElementById('refresh-btn').onclick = () => {
+      window._logSig = '';
+      loadState();
+      showToast('Refreshed');
+    };
+
     document.getElementById('connect-btn').onclick = async () => {
       const msg = document.getElementById('connect-msg');
-      msg.textContent = 'Instagram khul raha hai...';
-      try { const r = await api('/api/connect/url'); window.location.href = r.url; }
-      catch (e) {
-        msg.textContent = e.message + (window._redirectUri ? ' | Meta app mein Valid OAuth Redirect URI: ' + window._redirectUri : '');
-        if (/App ID|SECRET/.test(String(e.message))) {
-          const adv = document.querySelector('details.adv'); if (adv) adv.open = true;
+      msg.textContent = 'Opening Facebook / Instagram Login...';
+      try {
+        const r = await api('/api/connect/url');
+        window.location.href = r.url;
+      } catch (e) {
+        msg.textContent = e.message + (window._redirectUri ? ' | Valid OAuth Redirect URI: ' + window._redirectUri : '');
+        if (/App ID|SECRET/i.test(String(e.message))) {
           document.getElementById('settings-drawer').classList.remove('hidden');
-          const f = document.getElementById(/SECRET/.test(String(e.message)) ? 's-secret' : 's-appid');
+          const f = document.getElementById(/SECRET/i.test(String(e.message)) ? 's-secret' : 's-appid');
           f.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          setTimeout(() => f.focus(), 400);
+          setTimeout(() => f.focus(), 350);
         }
       }
     };
-
-    // app-style bottom tabs
-    (function () {
-      const panel = document.getElementById('app-panel');
-      const secs = Array.from(panel.children).filter(el => el.tagName === 'SECTION');
-      const setup = secs[0];
-      const hero = setup.querySelector('.connect-box');
-      const adv = document.createElement('details');
-      adv.className = 'adv';
-      adv.innerHTML = '<summary>Advanced - status &amp; settings</summary>';
-      Array.from(setup.children).filter(c => c !== hero).forEach(c => adv.appendChild(c));
-      setup.appendChild(adv);
-      const nav = document.createElement('nav');
-      nav.id = 'tabbar';
-      const tabs = [['\u2699\ufe0f', 'Setup'], ['\u2795', 'Create'], ['📋', 'Rules'], ['📡', 'Logs']];
-      nav.innerHTML = tabs.map((t, i) => '<button data-t="' + i + '"><b>' + t[0] + '</b><span>' + t[1] + '</span></button>').join('');
-      panel.insertAdjacentElement('afterend', nav);
-      function show(i) {
-        secs.forEach((el, j) => el.classList.toggle('tab-hidden', j !== i));
-        nav.querySelectorAll('button').forEach((b, j) => b.classList.toggle('active', j === i));
-        window.scrollTo({ top: 0 });
-      }
-      nav.addEventListener('click', e => { const b = e.target.closest('button'); if (b) show(Number(b.dataset.t)); });
-      show(0);
-    })();
 
     function setLive(on) {
       document.getElementById('live-badge').classList.toggle('off', !on);
       document.getElementById('live-txt').textContent = on ? 'LIVE' : 'OFFLINE';
     }
+
     setInterval(async () => {
       if (!PIN || document.hidden || appPanel.classList.contains('hidden')) return;
       try { await loadState(true); setLive(true); } catch (e) { setLive(false); }
-    }, 5000);
+    }, 6000);
+
     if (PIN) loadState().then(() => setLive(true)).catch(() => {});
   </script>
 </body>
@@ -1552,6 +2182,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1559,8 +2192,23 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, "application/json; charset=utf-8", json.dumps(obj).encode("utf-8"))
 
     def _check_auth(self) -> bool:
+        ip = self.client_address[0] if self.client_address else "unknown"
+        now = time.time()
+        with AUTH_LOCK:
+            recent = [t for t in AUTH_FAILS.get(ip, []) if now - t < 60]
+            if len(recent) >= 12:
+                AUTH_FAILS[ip] = recent
+                return False
         pin = (self.headers.get("X-Admin-Pin") or "").strip()
-        return hmac.compare_digest(pin, get_cfg("ADMIN_PIN") or "5306")
+        ok = hmac.compare_digest(pin, get_cfg("ADMIN_PIN") or "5306")
+        with AUTH_LOCK:
+            if ok:
+                AUTH_FAILS.pop(ip, None)
+            else:
+                recent = [t for t in AUTH_FAILS.get(ip, []) if now - t < 60]
+                recent.append(now)
+                AUTH_FAILS[ip] = recent
+        return ok
 
     def _parse(self, raw: bytes):
         try:
@@ -1573,8 +2221,24 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length") or "0")
-        return self.rfile.read(min(length, 1024 * 1024)) if length > 0 else b""
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        return self.rfile.read(min(max(length, 0), 1024 * 1024)) if length > 0 else b""
+
+    def _extract_signed_request(self, raw: bytes) -> str:
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        text = raw.decode("utf-8", errors="replace")
+        if "application/json" in ctype:
+            try:
+                obj = json.loads(text or "{}")
+                if isinstance(obj, dict):
+                    return str(obj.get("signed_request") or "")
+            except Exception:
+                return ""
+        form = parse_qs(text)
+        return (form.get("signed_request") or [""])[0]
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1582,47 +2246,103 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if path == "/health":
-            self._json(200, {"ok": True, "service": "srking-ig-comment-dm", "version": 7, "db": DB_PATH})
+            self._json(200, {"ok": True, "service": "srking-ig-comment-dm", "version": VERSION, "persistent_db": DB_PATH != ":memory:" and not DB_PATH.startswith("/tmp")})
             return
 
         if path == "/manifest.json":
             self._send(200, "application/manifest+json", MANIFEST.encode("utf-8"))
             return
+
         if path == "/icon.svg":
             self._send(200, "image/svg+xml", ICON_SVG.encode("utf-8"))
             return
+
+        if path == "/privacy":
+            page = render_legal_page("Privacy Policy", "Effective Date: December 2026 | Domain: ig.srkings.in", PRIVACY_BODY)
+            self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+            return
+
+        if path == "/terms":
+            page = render_legal_page("Terms of Service", "Effective Date: December 2026 | Domain: ig.srkings.in", TERMS_BODY)
+            self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+            return
+
+        if path == "/data-deletion":
+            code = (qs.get("code") or [""])[0].strip()
+            status_block = ""
+            if code:
+                with DB_LOCK:
+                    conn = get_db()
+                    row = conn.execute("SELECT code, status, created_at FROM deletion_requests WHERE code = ?", (code,)).fetchone()
+                    conn.close()
+                if row:
+                    status_block = (
+                        f'<div style="padding:14px 16px;border-radius:10px;border:1px solid rgba(16,185,129,.4);background:rgba(16,185,129,.1);margin-bottom:18px;">'
+                        f'<strong>Deletion Request Status:</strong> {html.escape(row["status"])}<br/>'
+                        f'<code>Code: {html.escape(row["code"])}</code> &bull; {html.escape(row["created_at"])}</div>'
+                    )
+                else:
+                    status_block = (
+                        f'<div style="padding:14px 16px;border-radius:10px;border:1px solid rgba(245,158,11,.4);background:rgba(245,158,11,.1);margin-bottom:18px;">'
+                        f'Confirmation code <code>{html.escape(code)}</code> was not found or has already been purged.</div>'
+                    )
+            body = status_block + """
+<p>SR KING IG Automation (<code>ig.srkings.in</code>) respects your right to remove your Facebook and Instagram data at any time.</p>
+<h2>How to Delete Your Data</h2>
+<ol style="color:#a1a1aa;padding-left:20px;">
+  <li>Open your <strong>Facebook Account Settings &rarr; Security and Login &rarr; Business Integrations</strong>.</li>
+  <li>Select <strong>SR KING IG Automation</strong> and click <strong>Remove</strong>.</li>
+  <li>Meta will automatically call our <code>POST /data-deletion</code> callback, which deletes all pending unlock records for your user ID and returns a confirmation code you can verify on this page.</li>
+</ol>
+<h2>Manual Deletion</h2>
+<p>Site administrators can also remove all stored tokens, rules, and logs directly from the self-hosted dashboard or by clearing the SQLite database volume.</p>
+"""
+            page = render_legal_page("User Data Deletion Instructions", "Meta Platform Data Deletion Compliance | ig.srkings.in", body)
+            self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+            return
+
+        if path == "/auth/deauthorize":
+            self._json(200, {"ok": True, "endpoint": "deauthorize", "status": "ready"})
+            return
+
         if path == "/auth/callback":
             code = ((qs.get("code") or [""])[0]).split("#")[0]
             st = (qs.get("state") or [""])[0]
             err = (qs.get("error_description") or qs.get("error") or [""])[0]
-            born = OAUTH_STATES.pop(st, 0)
+            born = consume_oauth_state(st)
             if err or not code:
-                page = CALLBACK_PAGE % {"delay": 6, "icon": "\u274c", "title": "Connect cancel / fail", "msg": err or "Code nahi mila"}
+                page = render_callback_page(6, "✕", "Connect Cancel / Failed", err or "Authorization code not received.", False)
             elif not born or time.time() - born > 600:
-                page = CALLBACK_PAGE % {"delay": 6, "icon": "\u23f3", "title": "Link expire ho gaya", "msg": "Dashboard se dubara Connect Instagram dabao."}
+                page = render_callback_page(6, "⏳", "Link Expired", "Please return to the dashboard and click Connect Instagram again.", False)
             else:
                 ok, msg = complete_oauth(code, public_base(self) + "/auth/callback")
-                page = CALLBACK_PAGE % ({"delay": 2, "icon": "\u2705", "title": "Connected " + msg, "msg": "Webhook subscribe ho gaya. Dashboard khul raha hai..."} if ok
-                                        else {"delay": 30, "icon": "\u274c", "title": "Connect fail", "msg": msg})
+                if ok:
+                    page = render_callback_page(2, "✓", f"Connected {msg}", "Webhook subscribed. Redirecting to dashboard...", True)
+                else:
+                    page = render_callback_page(30, "✕", "Connect Failed", msg, False)
             self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
             return
+
         if path == "/api/connect/url":
             if not self._check_auth():
                 self._json(401, {"error": "Unauthorized"})
                 return
             redirect_uri = public_base(self) + "/auth/callback"
             if not get_cfg("META_APP_SECRET"):
-                self._json(400, {"error": "META_APP_SECRET saved nahi hai - Settings mein ek baar daalo."})
+                self._json(400, {"error": "META_APP_SECRET saved nahi hai — API Settings mein ek baar daalo."})
                 return
             app_id = get_cfg("META_APP_ID") or derive_app_id()
             if not app_id:
-                self._json(400, {"error": "App ID auto-detect nahi ho paya. Ek baar Meta App ID daalo (App settings > Basic > App ID); secret pehle se saved hai."})
+                self._json(400, {"error": "Meta App ID missing hai — API Settings mein App ID daalo (App Settings > Basic > App ID)."})
                 return
-            import secrets as _sec
-            st = _sec.token_urlsafe(16)
-            OAUTH_STATES[st] = time.time()
+            st = issue_oauth_state()
             url = f"https://www.facebook.com/{FB_VER}/dialog/oauth?" + urllib.parse.urlencode({
-                "client_id": app_id, "redirect_uri": redirect_uri, "response_type": "code", "state": st, "scope": FB_SCOPES})
+                "client_id": app_id,
+                "redirect_uri": redirect_uri,
+                "response_type": "code",
+                "state": st,
+                "scope": FB_SCOPES,
+            })
             self._json(200, {"url": url, "redirect_uri": redirect_uri})
             return
 
@@ -1643,7 +2363,7 @@ class Handler(BaseHTTPRequestHandler):
             with DB_LOCK:
                 conn = get_db()
                 rules = [dict(r) for r in conn.execute("SELECT * FROM rules ORDER BY id DESC").fetchall()]
-                logs = [dict(r) for r in conn.execute("SELECT * FROM logs ORDER BY id DESC LIMIT 50").fetchall()]
+                logs = [dict(r) for r in conn.execute("SELECT * FROM logs ORDER BY id DESC LIMIT 60").fetchall()]
                 conn.close()
             self._json(200, {
                 "env": {
@@ -1658,7 +2378,7 @@ class Handler(BaseHTTPRequestHandler):
                     "token_kind": get_cfg("IG_TOKEN_KIND"),
                     "app_secret_set": bool(get_cfg("IG_APP_SECRET") or get_cfg("META_APP_SECRET")),
                     "redirect_uri": public_base(self) + "/auth/callback",
-                    "token_days_left": (int((int(get_cfg("IG_TOKEN_EXPIRES") or 0) - time.time()) / 86400) if get_cfg("IG_TOKEN_EXPIRES") else None),
+                    "token_days_left": (int((_safe_int(get_cfg("IG_TOKEN_EXPIRES"), 0) - time.time()) / 86400) if _safe_int(get_cfg("IG_TOKEN_EXPIRES"), 0) > 0 else None),
                     "persistent_db": DB_PATH != ":memory:" and not DB_PATH.startswith("/tmp"),
                 },
                 "rules": rules,
@@ -1689,6 +2409,39 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         raw = self._read_body()
 
+        if path == "/data-deletion":
+            sr = self._extract_signed_request(raw)
+            ok, info = parse_signed_request(sr)
+            if not ok:
+                self._json(400, {"error": str(info)})
+                return
+            uid = str(info.get("user_id") or "")
+            code = "del_" + secrets.token_hex(8)
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            with DB_LOCK:
+                conn = get_db()
+                if uid:
+                    conn.execute("DELETE FROM pending_unlocks WHERE igsid = ?", (uid,))
+                conn.execute("INSERT INTO deletion_requests (code, user_id, status, created_at) VALUES (?, ?, 'COMPLETED', ?)", (code, uid, now))
+                conn.commit()
+                conn.close()
+            add_log("meta-privacy", "", "", "-", "DATA_DELETED", f"code={code} user_id={uid or 'unknown'}")
+            self._json(200, {"url": f"{public_base(self)}/data-deletion?code={code}", "confirmation_code": code})
+            return
+
+        if path == "/auth/deauthorize":
+            sr = self._extract_signed_request(raw)
+            ok, info = parse_signed_request(sr)
+            if not ok:
+                self._json(400, {"error": str(info)})
+                return
+            uid = str(info.get("user_id") or "")
+            if uid and uid == get_cfg("IG_USER_ID"):
+                set_cfg({"IG_ACCESS_TOKEN": "", "IG_TOKEN_KIND": ""})
+            add_log("meta-auth", "", "", "-", "DEAUTHORIZED", f"user_id={uid or 'unknown'}")
+            self._json(200, {"ok": True, "deauthorized": True})
+            return
+
         if path == "/webhook":
             sig = self.headers.get("X-Hub-Signature-256", "")
             if not verify_meta_signature(raw, sig):
@@ -1699,16 +2452,22 @@ class Handler(BaseHTTPRequestHandler):
             except json.JSONDecodeError:
                 self._json(400, {"error": "Invalid JSON"})
                 return
+            if not isinstance(payload, dict):
+                self._json(400, {"error": "Webhook payload must be a JSON object"})
+                return
 
             try:
                 summary = "object=%s entries=%d fields=%s" % (
-                    payload.get("object"), len(payload.get("entry", [])),
-                    sorted({c.get("field") for e in payload.get("entry", []) for c in e.get("changes", [])} |
-                           {"messaging" for e in payload.get("entry", []) if e.get("messaging")}))
+                    payload.get("object"),
+                    len(payload.get("entry", [])),
+                    sorted(
+                        {c.get("field") for e in payload.get("entry", []) for c in e.get("changes", [])}
+                        | {"messaging" for e in payload.get("entry", []) if e.get("messaging")}
+                    ),
+                )
             except Exception:
                 summary = "unparsable structure"
             add_log("meta-webhook", "", "", "-", "WEBHOOK_RAW", summary)
-            # Reply 200 immediately; do the slow Meta API calls in the background.
             self._json(200, {"ok": True, "queued": True})
             threading.Thread(target=process_webhook, args=(payload,), daemon=True).start()
             return
@@ -1731,15 +2490,19 @@ class Handler(BaseHTTPRequestHandler):
             data = self._parse(raw)
             if data is None:
                 return
-            kw = (data.get("keyword") or "").strip()
-            media_id = (data.get("media_id") or "").strip()
-            dm_text = (data.get("dm_text") or "").strip()
-            pub_reply = (data.get("public_reply") or "").strip()
-            media_label = (data.get("media_label") or "").strip()
-            media_thumb = (data.get("media_thumb") or "").strip()
-            media_permalink = (data.get("media_permalink") or "").strip()
-            require_follow = 1 if int(data.get("require_follow", 1)) else 0
-            follow_prompt = (data.get("follow_prompt") or "").strip()
+            kw = str(data.get("keyword") or "").strip()
+            media_id = str(data.get("media_id") or "").strip()
+            dm_text = str(data.get("dm_text") or "").strip()
+            pub_reply = str(data.get("public_reply") or "").strip()
+            media_label = str(data.get("media_label") or "").strip()
+            media_thumb = str(data.get("media_thumb") or "").strip()
+            media_permalink = str(data.get("media_permalink") or "").strip()
+            try:
+                require_follow = 1 if int(data.get("require_follow", 1)) else 0
+            except (TypeError, ValueError):
+                self._json(400, {"error": "require_follow must be 0 or 1"})
+                return
+            follow_prompt = str(data.get("follow_prompt") or "").strip()
             if not media_id:
                 self._json(400, {"error": "Select a specific Reel (media_id required)"})
                 return
@@ -1770,10 +2533,32 @@ class Handler(BaseHTTPRequestHandler):
                 return
             res = handle_comment_event(
                 comment_id=f"sim_{int(time.time())}",
-                username=data.get("username", "demo_viewer"),
-                comment_text=data.get("text", "APK"),
-                media_id=data.get("media_id", ""),
+                username=str(data.get("username") or "demo_viewer"),
+                comment_text=str(data.get("text") or "APK"),
+                media_id=str(data.get("media_id") or ""),
                 dry_run=True,
+            )
+            self._json(200, res)
+            return
+
+        if path == "/api/simulate/follow":
+            if not self._check_auth():
+                self._json(401, {"error": "Unauthorized"})
+                return
+            data = self._parse(raw)
+            if data is None:
+                return
+            try:
+                rid = int(data.get("rule_id")) if data.get("rule_id") is not None else None
+            except (TypeError, ValueError):
+                self._json(400, {"error": "Invalid rule_id"})
+                return
+            follows = bool(data.get("follows", True))
+            res = handle_follow_verify_event(
+                igsid="sim_viewer_igsid",
+                rule_id=rid,
+                trigger_text="Simulated Button: I'm Following",
+                dry_run_follows=follows,
             )
             self._json(200, res)
             return
@@ -1787,7 +2572,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self._check_auth():
                 self._json(401, {"error": "Unauthorized"})
                 return
-            rid = path.split("/")[-1]
+            try:
+                rid = int(path.split("/")[-1])
+            except ValueError:
+                self._json(400, {"error": "Invalid rule ID"})
+                return
             data = self._parse(self._read_body())
             if data is None:
                 return
@@ -1796,16 +2585,27 @@ class Handler(BaseHTTPRequestHandler):
             for col in ("keyword", "media_id", "media_label", "media_thumb", "media_permalink", "dm_text", "public_reply", "require_follow", "follow_prompt", "enabled"):
                 if col in data:
                     fields.append(f"{col} = ?")
-                    vals.append(int(data[col]) if col in ("enabled", "require_follow") else str(data[col]).strip())
+                    if col in ("enabled", "require_follow"):
+                        try:
+                            vals.append(1 if int(data[col]) else 0)
+                        except (TypeError, ValueError):
+                            self._json(400, {"error": f"Invalid integer for {col}"})
+                            return
+                    else:
+                        vals.append(str(data[col]).strip())
             if not fields:
                 self._json(400, {"error": "No fields to update"})
                 return
             vals.append(rid)
             with DB_LOCK:
                 conn = get_db()
-                conn.execute(f"UPDATE rules SET {', '.join(fields)} WHERE id = ?", vals)
+                cur = conn.execute(f"UPDATE rules SET {', '.join(fields)} WHERE id = ?", vals)
                 conn.commit()
+                changed = cur.rowcount
                 conn.close()
+            if not changed:
+                self._json(404, {"error": "Rule not found"})
+                return
             self._json(200, {"ok": True})
             return
         self._json(404, {"error": "Not Found"})
@@ -1817,12 +2617,20 @@ class Handler(BaseHTTPRequestHandler):
             if not self._check_auth():
                 self._json(401, {"error": "Unauthorized"})
                 return
-            rid = path.split("/")[-1]
+            try:
+                rid = int(path.split("/")[-1])
+            except ValueError:
+                self._json(400, {"error": "Invalid rule ID"})
+                return
             with DB_LOCK:
                 conn = get_db()
-                conn.execute("DELETE FROM rules WHERE id = ?", (rid,))
+                cur = conn.execute("DELETE FROM rules WHERE id = ?", (rid,))
                 conn.commit()
+                deleted = cur.rowcount
                 conn.close()
+            if not deleted:
+                self._json(404, {"error": "Rule not found"})
+                return
             self._json(200, {"ok": True})
             return
         self._json(404, {"error": "Not Found"})
@@ -1832,7 +2640,7 @@ def main():
     init_db()
     threading.Thread(target=token_refresher, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"[SRKingIGDM] Running v7 on http://127.0.0.1:{PORT}/ (DB: {DB_PATH})", flush=True)
+    print(f"[SRKingIGDM] Running v{VERSION} on http://127.0.0.1:{PORT}/ (DB: {DB_PATH})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
