@@ -23,3 +23,7 @@ META_APP_SECRET=
 
 # Persistent disk: mount a volume at /data (DATA_DIR) so rules survive restarts
 DATA_DIR=/data
+
+# Optional (or set in dashboard Settings): Instagram app ID/secret for the Connect button
+IG_APP_ID=
+IG_APP_SECRET=

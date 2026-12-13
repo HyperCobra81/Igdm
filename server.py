@@ -39,6 +39,8 @@ ENV_DEFAULTS = {
     "IG_GRAPH_HOST": os.environ.get("IG_GRAPH_HOST", "graph.facebook.com").strip().rstrip("/"),
     "IG_GRAPH_VERSION": os.environ.get("IG_GRAPH_VERSION", "v21.0").strip(),
     "ADMIN_PIN": os.environ.get("ADMIN_PIN", "5306").strip(),
+    "IG_APP_ID": os.environ.get("IG_APP_ID", "").strip(),
+    "IG_APP_SECRET": os.environ.get("IG_APP_SECRET", "").strip(),
 }
 
 
@@ -158,6 +160,9 @@ def set_cfg(updates: dict):
         "IG_GRAPH_HOST",
         "IG_GRAPH_VERSION",
         "ADMIN_PIN",
+        "IG_APP_ID",
+        "IG_APP_SECRET",
+        "IG_TOKEN_EXPIRES",
     }
     with DB_LOCK:
         conn = get_db()
@@ -260,9 +265,9 @@ def find_matching_rule(comment_text: str, media_id: str):
     return None
 
 
-def call_meta_api(endpoint: str, payload: dict | None = None, method: str = "POST") -> tuple[bool, str]:
+def call_meta_api(endpoint: str, payload: dict | None = None, method: str = "POST", host: str | None = None) -> tuple[bool, str]:
     token = get_cfg("IG_ACCESS_TOKEN")
-    graph_host = get_cfg("IG_GRAPH_HOST") or "graph.facebook.com"
+    graph_host = host or get_cfg("IG_GRAPH_HOST") or "graph.facebook.com"
     graph_ver = get_cfg("IG_GRAPH_VERSION") or "v21.0"
     if not token:
         return False, "IG_ACCESS_TOKEN not configured"
@@ -292,7 +297,7 @@ def send_ig_message(payload: dict) -> tuple[bool, str]:
     if not user_id:
         return False, "IG_USER_ID not configured"
     ok, resp = call_meta_api(f"{user_id}/messages", payload, method="POST")
-    if not ok and get_cfg("IG_GRAPH_HOST") == "graph.facebook.com":
+    if not ok:
         fb_ok, fb_resp = call_meta_api("me/messages", payload, method="POST")
         if fb_ok:
             return fb_ok, fb_resp
@@ -382,16 +387,24 @@ def fetch_instagram_reels(limit: int = 30, group_pairs: bool = True) -> tuple[bo
     user_id = get_cfg("IG_USER_ID")
     if not token:
         return False, "Set IG_ACCESS_TOKEN first in API Settings."
-    target = user_id if user_id else "me"
     fields = urllib.parse.quote("id,caption,media_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count")
-    ok, body = call_meta_api(f"{target}/media?fields={fields}&limit={limit}", method="GET")
-    if not ok and target != "me":
-        # Preserve original error if fallback also fails
-        fb_ok, fb_body = call_meta_api(f"me/media?fields={fields}&limit={limit}", method="GET")
-        if fb_ok:
-            ok, body = fb_ok, fb_body
+    cfg_host = get_cfg("IG_GRAPH_HOST") or "graph.facebook.com"
+    other_host = "graph.instagram.com" if cfg_host == "graph.facebook.com" else "graph.facebook.com"
+    attempts, ok, body = [], False, ""
+    for host in (cfg_host, other_host):
+        for target in (["me", user_id] if user_id else ["me"]):
+            a_ok, a_body = call_meta_api(f"{target}/media?fields={fields}&limit={limit}", method="GET", host=host)
+            if a_ok:
+                ok, body = True, a_body
+                if host != cfg_host:
+                    set_cfg({"IG_GRAPH_HOST": host})
+                break
+            attempts.append(f"{host}/{'me' if target == 'me' else 'ID'}: {a_body[:150]}")
+        if ok:
+            break
     if not ok:
-        return False, body
+        return False, ("Meta ne har host/ID combination reject kiya - token is account ka nahi lag raha. "
+                       "Settings tab mein 'Connect Instagram' button se dubara connect karo. Details: " + " || ".join(attempts))
     try:
         parsed = json.loads(body)
         items = []
@@ -635,20 +648,120 @@ def handle_follow_verify_event(igsid: str, rule_id: int | None = None, trigger_t
 
 
 def verify_meta_signature(raw_body: bytes, sig_header: str) -> bool:
-    secret = get_cfg("META_APP_SECRET")
-    if not secret:
+    secrets = [x for x in (get_cfg("META_APP_SECRET"), get_cfg("IG_APP_SECRET")) if x]
+    if not secrets:
         return True
     if not sig_header or not sig_header.startswith("sha256="):
         return False
-    expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, sig_header.strip())
+    for sec in secrets:
+        expected = "sha256=" + hmac.new(sec.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(expected, sig_header.strip()):
+            return True
+    return False
+
+
+# ================= Instagram OAuth ("Connect Instagram" like ManyChat) =================
+OAUTH_STATES: dict = {}
+IG_SCOPES = "instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments"
+
+
+def public_base(handler) -> str:
+    env = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+    if env:
+        return env
+    host = (handler.headers.get("X-Forwarded-Host") or handler.headers.get("Host") or "localhost").split(",")[0].strip()
+    proto = (handler.headers.get("X-Forwarded-Proto") or ("http" if host.startswith(("localhost", "127.")) else "https")).split(",")[0].strip()
+    return f"{proto}://{host}"
+
+
+def http_json(url: str, data: bytes | None = None, method: str = "GET"):
+    req = urllib.request.Request(url, data=data, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return True, json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+    except urllib.error.HTTPError as e:
+        return False, e.read().decode("utf-8", errors="replace")[:300]
+    except Exception as e:
+        return False, str(e)[:300]
+
+
+def complete_oauth(code: str, redirect_uri: str) -> tuple[bool, str]:
+    app_id = get_cfg("IG_APP_ID")
+    secret = get_cfg("IG_APP_SECRET") or get_cfg("META_APP_SECRET")
+    form = urllib.parse.urlencode({"client_id": app_id, "client_secret": secret, "grant_type": "authorization_code",
+                                   "redirect_uri": redirect_uri, "code": code}).encode()
+    ok, r = http_json("https://api.instagram.com/oauth/access_token", form, "POST")
+    if not ok or not isinstance(r, dict):
+        return False, f"Code exchange failed: {r}"
+    rec = r["data"][0] if isinstance(r.get("data"), list) and r["data"] else r
+    tok = rec.get("access_token")
+    if not tok:
+        return False, f"No access_token in reply: {str(r)[:200]}"
+    exp = 3600
+    ok, ll = http_json("https://graph.instagram.com/access_token?" + urllib.parse.urlencode(
+        {"grant_type": "ig_exchange_token", "client_secret": secret, "access_token": tok}))
+    if ok and isinstance(ll, dict) and ll.get("access_token"):
+        tok, exp = ll["access_token"], int(ll.get("expires_in") or 5184000)
+    ok, me = http_json("https://graph.instagram.com/v21.0/me?" + urllib.parse.urlencode(
+        {"fields": "user_id,username", "access_token": tok}))
+    me = me if ok and isinstance(me, dict) else {}
+    uid = str(me.get("user_id") or me.get("id") or rec.get("user_id") or "")
+    uname = str(me.get("username") or "")
+    upd = {"IG_ACCESS_TOKEN": tok, "IG_USER_ID": uid, "IG_GRAPH_HOST": "graph.instagram.com",
+           "IG_TOKEN_EXPIRES": str(int(time.time()) + exp)}
+    if uname:
+        upd["IG_OWN_USERNAME"] = uname
+    set_cfg(upd)
+    sub_ok, sub = http_json("https://graph.instagram.com/v21.0/me/subscribed_apps?" + urllib.parse.urlencode(
+        {"subscribed_fields": "comments,messages,messaging_postbacks", "access_token": tok}), b"", "POST")
+    add_log("system", "", "", "-", "CONNECTED", f"@{uname} id={uid} | webhook subscribe: {'ok' if sub_ok else str(sub)[:140]}")
+    return True, f"@{uname or uid}"
+
+
+def token_refresher():
+    while True:
+        time.sleep(6 * 3600)
+        try:
+            exp = int(get_cfg("IG_TOKEN_EXPIRES") or 0)
+            tok = get_cfg("IG_ACCESS_TOKEN")
+            if tok and exp and exp - time.time() < 15 * 86400 and get_cfg("IG_GRAPH_HOST") == "graph.instagram.com":
+                ok, r = http_json("https://graph.instagram.com/refresh_access_token?" + urllib.parse.urlencode(
+                    {"grant_type": "ig_refresh_token", "access_token": tok}))
+                if ok and isinstance(r, dict) and r.get("access_token"):
+                    set_cfg({"IG_ACCESS_TOKEN": r["access_token"], "IG_TOKEN_EXPIRES": str(int(time.time()) + int(r.get("expires_in") or 5184000))})
+                    add_log("system", "", "", "-", "TOKEN_REFRESHED", "Auto-refreshed for 60 more days")
+                else:
+                    add_log("system", "", "", "-", "TOKEN_REFRESH_FAILED", str(r)[:200])
+        except Exception as e:
+            add_log("system", "", "", "-", "TOKEN_REFRESH_FAILED", repr(e)[:200])
+
+
+MANIFEST = json.dumps({"name": "SR KING IG DM", "short_name": "SR KING", "start_url": "/", "display": "standalone",
+                       "background_color": "#07060d", "theme_color": "#07060d",
+                       "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}]})
+ICON_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+            '<stop offset="0" stop-color="#ff4fa3"/><stop offset=".55" stop-color="#a78bfa"/><stop offset="1" stop-color="#fb923c"/></linearGradient></defs>'
+            '<rect width="512" height="512" fill="#07060d"/><rect x="64" y="64" width="384" height="384" rx="110" fill="url(#g)"/>'
+            '<text x="256" y="320" font-size="190" font-family="Arial" font-weight="900" text-anchor="middle" fill="#fff">SR</text></svg>')
+
+CALLBACK_PAGE = """<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="%(delay)s;url=/"><title>Instagram connect</title></head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#07060d;color:#f5f3ff;font-family:system-ui,sans-serif;text-align:center;padding:24px">
+<div><div style="font-size:64px">%(icon)s</div><h2 style="margin:8px 0">%(title)s</h2><p style="opacity:.75;max-width:420px;word-break:break-word">%(msg)s</p>
+<a href="/" style="color:#a78bfa">Dashboard kholo</a></div></body></html>"""
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#07060d" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <title>SR KING | Comment-to-DM v5</title>
   <style>
     :root {
@@ -733,6 +846,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             border: 1px solid rgba(255,79,163,.5); background: rgba(255,79,163,.09); }
     .check-row { display: flex; align-items: center; gap: 9px; margin-top: 12px; font-size: .86rem; }
     .check-row input { width: auto; accent-color: var(--pink); }
+    body { padding-top: calc(14px + env(safe-area-inset-top)); padding-bottom: calc(104px + env(safe-area-inset-bottom)); }
+    .tab-hidden { display: none !important; }
+    #tabbar { position: fixed; left: 12px; right: 12px; bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 20; display: flex; gap: 4px;
+            max-width: 520px; margin: 0 auto; padding: 8px; border-radius: 26px; border: 1px solid var(--border);
+            background: rgba(18,13,31,.74); backdrop-filter: blur(24px) saturate(160%); -webkit-backdrop-filter: blur(24px) saturate(160%);
+            box-shadow: 0 22px 44px -10px rgba(0,0,0,.85), inset 0 1px 0 rgba(255,255,255,.2); }
+    #app-panel.hidden + #tabbar { display: none; }
+    #tabbar button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 2px; font-size: .68rem;
+            border-radius: 18px; background: transparent; box-shadow: none; color: var(--muted); }
+    #tabbar button b { font-size: 1.3rem; line-height: 1; }
+    #tabbar button.active { color: #fff; background: linear-gradient(145deg, rgba(255,79,163,.38), rgba(167,139,250,.3));
+            box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 8px 18px -8px rgba(255,79,163,.8); }
+    .connect-box { padding: 16px; margin: 14px 0 6px; border-radius: 18px; border: 1px solid rgba(255,79,163,.4);
+            background: linear-gradient(145deg, rgba(255,79,163,.14), rgba(167,139,250,.08)); }
+    .connect-title { font-weight: 800; font-size: 1.05rem; margin-bottom: 2px; }
+    button.big { width: 100%; margin-top: 12px; padding: 15px; font-size: 1rem; border-radius: 16px; }
+    @media (max-width: 600px) { .card { padding: 16px; border-radius: 20px; } header { padding: 14px 16px; border-radius: 20px; } h1 { font-size: 1.25rem; } }
     @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
   </style>
 </head>
@@ -762,6 +892,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
           <div class="tag">META WEBHOOK &amp; API STATUS</div>
           <button id="toggle-settings-btn" class="outline sm">Edit Token / Settings</button>
+        </div>
+        <div class="connect-box">
+          <div class="connect-title" id="connect-title">Instagram connect nahi hai</div>
+          <div class="muted" id="connect-sub">1 tap mein connect karo - token copy-paste ki zarurat nahi.</div>
+          <button id="connect-btn" class="big">Connect Instagram</button>
+          <div class="mono muted" id="connect-msg" style="margin-top:8px;"></div>
         </div>
         <div class="mono" style="margin-top:8px;">
           Callback URL: <strong id="cb-url"></strong>
@@ -800,6 +936,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div>
               <label>META_APP_SECRET (WEBHOOK SECURITY)</label>
               <input id="s-secret" type="password" placeholder="App Settings -> Basic -> App Secret (blank = keep)" />
+            </div>
+            <div>
+              <label>INSTAGRAM APP ID (FOR CONNECT BUTTON)</label>
+              <input id="s-appid" placeholder="Meta Dashboard -> Instagram -> API setup with Instagram login -> Instagram app ID" />
+            </div>
+            <div>
+              <label>INSTAGRAM APP SECRET (FOR CONNECT BUTTON)</label>
+              <input id="s-appsecret" type="password" placeholder="Instagram app secret (blank = keep)" />
             </div>
             <div>
               <label>NEW ADMIN PIN (OPTIONAL)</label>
@@ -1035,7 +1179,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <span class="pill ${env.persistent_db ? 'ok' : 'warn'}">DB: ${env.persistent_db ? 'PERSISTENT' : 'TEMPORARY - rules lost on restart'}</span>
       `;
 
+      renderConnect(env);
       if (!live) {
+        document.getElementById('s-appid').value = env.app_id || '';
         document.getElementById('s-uid').value = env.user_id || '';
         document.getElementById('s-verify').value = env.verify_token || '';
         document.getElementById('s-host').value = env.graph_host || 'graph.facebook.com';
@@ -1154,6 +1300,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (tok) payload.IG_ACCESS_TOKEN = tok;
       const sec = document.getElementById('s-secret').value.trim();
       if (sec) payload.META_APP_SECRET = sec;
+      const aid = document.getElementById('s-appid').value.trim();
+      if (aid) payload.IG_APP_ID = aid;
+      const asec = document.getElementById('s-appsecret').value.trim();
+      if (asec) payload.IG_APP_SECRET = asec;
       const newPin = document.getElementById('s-pin').value.trim();
       if (newPin) payload.ADMIN_PIN = newPin;
       try {
@@ -1165,6 +1315,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         document.getElementById('s-token').value = '';
         document.getElementById('s-secret').value = '';
+        document.getElementById('s-appsecret').value = '';
         msg.textContent = 'Saved! Click "Load My Instagram Reels".';
         await loadState();
       } catch (e) {
@@ -1270,6 +1421,40 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     document.getElementById('refresh-btn').onclick = () => loadState();
 
+    function renderConnect(env) {
+      const ok = env.token_set && env.user_id_set;
+      document.getElementById('connect-title').textContent = ok ? ('Connected: @' + (env.own_username || env.user_id)) : 'Instagram connect nahi hai';
+      document.getElementById('connect-sub').textContent = ok
+        ? ('Token baaki: ' + (env.token_days_left != null ? env.token_days_left + ' din (auto-refresh ON)' : 'manual token') + ' - galat chale to dubara Connect karo.')
+        : '1 tap mein connect karo - token copy-paste ki zarurat nahi.';
+      document.getElementById('connect-btn').textContent = ok ? 'Reconnect Instagram' : 'Connect Instagram';
+      window._redirectUri = env.redirect_uri || '';
+    }
+    document.getElementById('connect-btn').onclick = async () => {
+      const msg = document.getElementById('connect-msg');
+      msg.textContent = 'Instagram khul raha hai...';
+      try { const r = await api('/api/connect/url'); window.location.href = r.url; }
+      catch (e) { msg.textContent = e.message + (window._redirectUri ? ' | Meta app mein Valid OAuth Redirect URI: ' + window._redirectUri : ''); }
+    };
+
+    // app-style bottom tabs
+    (function () {
+      const panel = document.getElementById('app-panel');
+      const secs = Array.from(panel.children).filter(el => el.tagName === 'SECTION');
+      const nav = document.createElement('nav');
+      nav.id = 'tabbar';
+      const tabs = [['\u2699\ufe0f', 'Setup'], ['\u2795', 'Create'], ['📋', 'Rules'], ['📡', 'Logs']];
+      nav.innerHTML = tabs.map((t, i) => '<button data-t="' + i + '"><b>' + t[0] + '</b><span>' + t[1] + '</span></button>').join('');
+      panel.insertAdjacentElement('afterend', nav);
+      function show(i) {
+        secs.forEach((el, j) => el.classList.toggle('tab-hidden', j !== i));
+        nav.querySelectorAll('button').forEach((b, j) => b.classList.toggle('active', j === i));
+        window.scrollTo({ top: 0 });
+      }
+      nav.addEventListener('click', e => { const b = e.target.closest('button'); if (b) show(Number(b.dataset.t)); });
+      show(0);
+    })();
+
     function setLive(on) {
       document.getElementById('live-badge').classList.toggle('off', !on);
       document.getElementById('live-txt').textContent = on ? 'LIVE' : 'OFFLINE';
@@ -1366,7 +1551,45 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if path == "/health":
-            self._json(200, {"ok": True, "service": "srking-ig-comment-dm", "version": 5, "db": DB_PATH})
+            self._json(200, {"ok": True, "service": "srking-ig-comment-dm", "version": 6, "db": DB_PATH})
+            return
+
+        if path == "/manifest.json":
+            self._send(200, "application/manifest+json", MANIFEST.encode("utf-8"))
+            return
+        if path == "/icon.svg":
+            self._send(200, "image/svg+xml", ICON_SVG.encode("utf-8"))
+            return
+        if path == "/auth/callback":
+            code = ((qs.get("code") or [""])[0]).split("#")[0]
+            st = (qs.get("state") or [""])[0]
+            err = (qs.get("error_description") or qs.get("error") or [""])[0]
+            born = OAUTH_STATES.pop(st, 0)
+            if err or not code:
+                page = CALLBACK_PAGE % {"delay": 6, "icon": "\u274c", "title": "Connect cancel / fail", "msg": err or "Code nahi mila"}
+            elif not born or time.time() - born > 600:
+                page = CALLBACK_PAGE % {"delay": 6, "icon": "\u23f3", "title": "Link expire ho gaya", "msg": "Dashboard se dubara Connect Instagram dabao."}
+            else:
+                ok, msg = complete_oauth(code, public_base(self) + "/auth/callback")
+                page = CALLBACK_PAGE % ({"delay": 2, "icon": "\u2705", "title": "Connected " + msg, "msg": "Webhook subscribe ho gaya. Dashboard khul raha hai..."} if ok
+                                        else {"delay": 30, "icon": "\u274c", "title": "Connect fail", "msg": msg})
+            self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+            return
+        if path == "/api/connect/url":
+            if not self._check_auth():
+                self._json(401, {"error": "Unauthorized"})
+                return
+            redirect_uri = public_base(self) + "/auth/callback"
+            if not get_cfg("IG_APP_ID") or not (get_cfg("IG_APP_SECRET") or get_cfg("META_APP_SECRET")):
+                self._json(400, {"error": "Pehle Settings mein IG_APP_ID aur IG_APP_SECRET (Instagram app ID/secret) save karo."})
+                return
+            import secrets as _sec
+            st = _sec.token_urlsafe(16)
+            OAUTH_STATES[st] = time.time()
+            url = "https://www.instagram.com/oauth/authorize?" + urllib.parse.urlencode({
+                "force_reauth": "true", "client_id": get_cfg("IG_APP_ID"), "redirect_uri": redirect_uri,
+                "response_type": "code", "scope": IG_SCOPES, "state": st})
+            self._json(200, {"url": url, "redirect_uri": redirect_uri})
             return
 
         if path == "/webhook":
@@ -1396,7 +1619,11 @@ class Handler(BaseHTTPRequestHandler):
                     "verify_token": get_cfg("WEBHOOK_VERIFY_TOKEN"),
                     "graph_host": get_cfg("IG_GRAPH_HOST"),
                     "own_username": get_cfg("IG_OWN_USERNAME"),
-                    "signature_check": bool(get_cfg("META_APP_SECRET")),
+                    "signature_check": bool(get_cfg("META_APP_SECRET") or get_cfg("IG_APP_SECRET")),
+                    "app_id": get_cfg("IG_APP_ID"),
+                    "app_secret_set": bool(get_cfg("IG_APP_SECRET") or get_cfg("META_APP_SECRET")),
+                    "redirect_uri": public_base(self) + "/auth/callback",
+                    "token_days_left": (int((int(get_cfg("IG_TOKEN_EXPIRES") or 0) - time.time()) / 86400) if get_cfg("IG_TOKEN_EXPIRES") else None),
                     "persistent_db": DB_PATH != ":memory:" and not DB_PATH.startswith("/tmp"),
                 },
                 "rules": rules,
@@ -1568,8 +1795,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
+    threading.Thread(target=token_refresher, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"[SRKingIGDM] Running v5 on http://127.0.0.1:{PORT}/ (DB: {DB_PATH})", flush=True)
+    print(f"[SRKingIGDM] Running v6 on http://127.0.0.1:{PORT}/ (DB: {DB_PATH})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
