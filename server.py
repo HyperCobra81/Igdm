@@ -1434,7 +1434,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const msg = document.getElementById('connect-msg');
       msg.textContent = 'Instagram khul raha hai...';
       try { const r = await api('/api/connect/url'); window.location.href = r.url; }
-      catch (e) { msg.textContent = e.message + (window._redirectUri ? ' | Meta app mein Valid OAuth Redirect URI: ' + window._redirectUri : ''); }
+      catch (e) {
+        msg.textContent = e.message + (window._redirectUri ? ' | Meta app mein Valid OAuth Redirect URI: ' + window._redirectUri : '');
+        if (String(e.message).indexOf('IG_APP_ID') >= 0) {
+          document.getElementById('settings-drawer').classList.remove('hidden');
+          const f = document.getElementById('s-appid');
+          f.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          setTimeout(() => f.focus(), 400);
+        }
+      }
     };
 
     // app-style bottom tabs
