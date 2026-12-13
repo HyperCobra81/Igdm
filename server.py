@@ -40,6 +40,7 @@ ENV_DEFAULTS = {
     "IG_GRAPH_VERSION": os.environ.get("IG_GRAPH_VERSION", "v21.0").strip(),
     "ADMIN_PIN": os.environ.get("ADMIN_PIN", "5306").strip(),
     "IG_APP_ID": os.environ.get("IG_APP_ID", "").strip(),
+    "META_APP_ID": os.environ.get("META_APP_ID", "").strip(),
     "IG_APP_SECRET": os.environ.get("IG_APP_SECRET", "").strip(),
 }
 
@@ -163,6 +164,8 @@ def set_cfg(updates: dict):
         "IG_APP_ID",
         "IG_APP_SECRET",
         "IG_TOKEN_EXPIRES",
+        "META_APP_ID",
+        "IG_TOKEN_KIND",
     }
     with DB_LOCK:
         conn = get_db()
@@ -662,7 +665,7 @@ def verify_meta_signature(raw_body: bytes, sig_header: str) -> bool:
 
 # ================= Instagram OAuth ("Connect Instagram" like ManyChat) =================
 OAUTH_STATES: dict = {}
-IG_SCOPES = "instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments"
+FB_SCOPES = "pages_show_list,pages_read_engagement,pages_manage_metadata,pages_messaging,instagram_basic,instagram_manage_comments,instagram_manage_messages,business_management"
 
 
 def public_base(handler) -> str:
@@ -685,37 +688,52 @@ def http_json(url: str, data: bytes | None = None, method: str = "GET"):
         return False, str(e)[:300]
 
 
-def complete_oauth(code: str, redirect_uri: str) -> tuple[bool, str]:
-    app_id = get_cfg("IG_APP_ID")
-    secret = get_cfg("IG_APP_SECRET") or get_cfg("META_APP_SECRET")
-    form = urllib.parse.urlencode({"client_id": app_id, "client_secret": secret, "grant_type": "authorization_code",
-                                   "redirect_uri": redirect_uri, "code": code}).encode()
-    ok, r = http_json("https://api.instagram.com/oauth/access_token", form, "POST")
-    if not ok or not isinstance(r, dict):
-        return False, f"Code exchange failed: {r}"
-    rec = r["data"][0] if isinstance(r.get("data"), list) and r["data"] else r
-    tok = rec.get("access_token")
+FB_VER = "v21.0"
+
+
+def derive_app_id() -> str:
+    """The saved token already knows which Meta app it belongs to - no need to type the App ID."""
+    tok = get_cfg("IG_ACCESS_TOKEN")
     if not tok:
-        return False, f"No access_token in reply: {str(r)[:200]}"
-    exp = 3600
-    ok, ll = http_json("https://graph.instagram.com/access_token?" + urllib.parse.urlencode(
-        {"grant_type": "ig_exchange_token", "client_secret": secret, "access_token": tok}))
+        return ""
+    ok, r = http_json(f"https://graph.facebook.com/{FB_VER}/app?" + urllib.parse.urlencode({"access_token": tok}))
+    if ok and isinstance(r, dict) and r.get("id"):
+        set_cfg({"META_APP_ID": str(r["id"])})
+        return str(r["id"])
+    return ""
+
+
+def complete_oauth(code: str, redirect_uri: str) -> tuple[bool, str]:
+    app_id = get_cfg("META_APP_ID")
+    secret = get_cfg("META_APP_SECRET")
+    q = urllib.parse.urlencode({"client_id": app_id, "redirect_uri": redirect_uri, "client_secret": secret, "code": code})
+    ok, r = http_json(f"https://graph.facebook.com/{FB_VER}/oauth/access_token?" + q)
+    if not ok or not isinstance(r, dict) or not r.get("access_token"):
+        return False, f"Code exchange failed: {r}"
+    user_tok = r["access_token"]
+    ok, ll = http_json(f"https://graph.facebook.com/{FB_VER}/oauth/access_token?" + urllib.parse.urlencode(
+        {"grant_type": "fb_exchange_token", "client_id": app_id, "client_secret": secret, "fb_exchange_token": user_tok}))
     if ok and isinstance(ll, dict) and ll.get("access_token"):
-        tok, exp = ll["access_token"], int(ll.get("expires_in") or 5184000)
-    ok, me = http_json("https://graph.instagram.com/v21.0/me?" + urllib.parse.urlencode(
-        {"fields": "user_id,username", "access_token": tok}))
-    me = me if ok and isinstance(me, dict) else {}
-    uid = str(me.get("user_id") or me.get("id") or rec.get("user_id") or "")
-    uname = str(me.get("username") or "")
-    upd = {"IG_ACCESS_TOKEN": tok, "IG_USER_ID": uid, "IG_GRAPH_HOST": "graph.instagram.com",
-           "IG_TOKEN_EXPIRES": str(int(time.time()) + exp)}
-    if uname:
-        upd["IG_OWN_USERNAME"] = uname
-    set_cfg(upd)
-    sub_ok, sub = http_json("https://graph.instagram.com/v21.0/me/subscribed_apps?" + urllib.parse.urlencode(
-        {"subscribed_fields": "comments,messages,messaging_postbacks", "access_token": tok}), b"", "POST")
-    add_log("system", "", "", "-", "CONNECTED", f"@{uname} id={uid} | webhook subscribe: {'ok' if sub_ok else str(sub)[:140]}")
-    return True, f"@{uname or uid}"
+        user_tok = ll["access_token"]   # long-lived user token -> page tokens below never expire
+    ok, acc = http_json(f"https://graph.facebook.com/{FB_VER}/me/accounts?" + urllib.parse.urlencode(
+        {"fields": "id,name,access_token,instagram_business_account{id,username}", "limit": "50", "access_token": user_tok}))
+    pages = [x for x in (acc.get("data") if ok and isinstance(acc, dict) else []) or [] if x.get("instagram_business_account")]
+    if not pages:
+        return False, ("Koi Facebook Page nahi mila jisse Instagram Business/Creator account linked ho. "
+                       "Instagram app > Settings > Account type and tools > Page connect karo, phir dubara try karo. "
+                       f"(Meta reply: {str(acc)[:150]})")
+    cur = get_cfg("IG_USER_ID")
+    page = next((x for x in pages if x["instagram_business_account"].get("id") == cur), pages[0])
+    ig = page["instagram_business_account"]
+    set_cfg({"IG_ACCESS_TOKEN": page["access_token"], "IG_USER_ID": str(ig.get("id") or ""), "IG_GRAPH_HOST": "graph.facebook.com",
+             "IG_TOKEN_KIND": "page", "IG_TOKEN_EXPIRES": "", "IG_OWN_USERNAME": str(ig.get("username") or get_cfg("IG_OWN_USERNAME"))})
+    sub_ok, sub = http_json(f"https://graph.facebook.com/{FB_VER}/{page['id']}/subscribed_apps?" + urllib.parse.urlencode(
+        {"subscribed_fields": "messages,messaging_postbacks", "access_token": page["access_token"]}), b"", "POST")
+    others = ", ".join("@" + str(x["instagram_business_account"].get("username")) for x in pages if x is not page)
+    add_log("system", "", "", "-", "CONNECTED",
+            f"@{ig.get('username')} via Page '{page.get('name')}' | DM webhook subscribe: {'ok' if sub_ok else str(sub)[:140]}"
+            + (f" | other accounts: {others}" if others else ""))
+    return True, "@" + str(ig.get("username") or ig.get("id"))
 
 
 def token_refresher():
@@ -860,7 +878,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 8px 18px -8px rgba(255,79,163,.8); }
     .connect-box { padding: 16px; margin: 14px 0 6px; border-radius: 18px; border: 1px solid rgba(255,79,163,.4);
             background: linear-gradient(145deg, rgba(255,79,163,.14), rgba(167,139,250,.08)); }
-    .connect-title { font-weight: 800; font-size: 1.05rem; margin-bottom: 2px; }
+    .connect-title { font-weight: 800; font-size: 1.3rem; margin-bottom: 4px; }
+    .connect-box { text-align: center; padding: 28px 18px; margin-top: 4px; }
+    .adv { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 10px; }
+    .adv > summary { cursor: pointer; color: var(--brass); font: .76rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; padding: 8px 0; }
     button.big { width: 100%; margin-top: 12px; padding: 15px; font-size: 1rem; border-radius: 16px; }
     @media (max-width: 600px) { .card { padding: 16px; border-radius: 20px; } header { padding: 14px 16px; border-radius: 20px; } h1 { font-size: 1.25rem; } }
     @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
@@ -938,12 +959,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <input id="s-secret" type="password" placeholder="App Settings -> Basic -> App Secret (blank = keep)" />
             </div>
             <div>
-              <label>INSTAGRAM APP ID (FOR CONNECT BUTTON)</label>
-              <input id="s-appid" placeholder="Meta Dashboard -> Instagram -> API setup with Instagram login -> Instagram app ID" />
-            </div>
-            <div>
-              <label>INSTAGRAM APP SECRET (FOR CONNECT BUTTON)</label>
-              <input id="s-appsecret" type="password" placeholder="Instagram app secret (blank = keep)" />
+              <label>META APP ID (AUTO-DETECT HOTA HAI, SIRF ZARURAT PE)</label>
+              <input id="s-appid" placeholder="App settings -> Basic -> App ID" />
             </div>
             <div>
               <label>NEW ADMIN PIN (OPTIONAL)</label>
@@ -1301,9 +1318,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const sec = document.getElementById('s-secret').value.trim();
       if (sec) payload.META_APP_SECRET = sec;
       const aid = document.getElementById('s-appid').value.trim();
-      if (aid) payload.IG_APP_ID = aid;
-      const asec = document.getElementById('s-appsecret').value.trim();
-      if (asec) payload.IG_APP_SECRET = asec;
+      if (aid) payload.META_APP_ID = aid;
       const newPin = document.getElementById('s-pin').value.trim();
       if (newPin) payload.ADMIN_PIN = newPin;
       try {
@@ -1315,7 +1330,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         document.getElementById('s-token').value = '';
         document.getElementById('s-secret').value = '';
-        document.getElementById('s-appsecret').value = '';
         msg.textContent = 'Saved! Click "Load My Instagram Reels".';
         await loadState();
       } catch (e) {
@@ -1425,8 +1439,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const ok = env.token_set && env.user_id_set;
       document.getElementById('connect-title').textContent = ok ? ('Connected: @' + (env.own_username || env.user_id)) : 'Instagram connect nahi hai';
       document.getElementById('connect-sub').textContent = ok
-        ? ('Token baaki: ' + (env.token_days_left != null ? env.token_days_left + ' din (auto-refresh ON)' : 'manual token') + ' - galat chale to dubara Connect karo.')
-        : '1 tap mein connect karo - token copy-paste ki zarurat nahi.';
+        ? (env.token_kind === 'page' ? 'Permanent Page token - ab kuch karne ki zarurat nahi.'
+           : 'Purana manual token hai - Reconnect dabao, sahi token apne aap ban jayega.')
+        : 'Ek tap: Facebook login -> Allow -> done. Token copy-paste nahi.';
       document.getElementById('connect-btn').textContent = ok ? 'Reconnect Instagram' : 'Connect Instagram';
       window._redirectUri = env.redirect_uri || '';
     }
@@ -1436,9 +1451,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       try { const r = await api('/api/connect/url'); window.location.href = r.url; }
       catch (e) {
         msg.textContent = e.message + (window._redirectUri ? ' | Meta app mein Valid OAuth Redirect URI: ' + window._redirectUri : '');
-        if (String(e.message).indexOf('IG_APP_ID') >= 0) {
+        if (/App ID|SECRET/.test(String(e.message))) {
+          const adv = document.querySelector('details.adv'); if (adv) adv.open = true;
           document.getElementById('settings-drawer').classList.remove('hidden');
-          const f = document.getElementById('s-appid');
+          const f = document.getElementById(/SECRET/.test(String(e.message)) ? 's-secret' : 's-appid');
           f.scrollIntoView({ behavior: 'smooth', block: 'center' });
           setTimeout(() => f.focus(), 400);
         }
@@ -1449,6 +1465,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     (function () {
       const panel = document.getElementById('app-panel');
       const secs = Array.from(panel.children).filter(el => el.tagName === 'SECTION');
+      const setup = secs[0];
+      const hero = setup.querySelector('.connect-box');
+      const adv = document.createElement('details');
+      adv.className = 'adv';
+      adv.innerHTML = '<summary>Advanced - status &amp; settings</summary>';
+      Array.from(setup.children).filter(c => c !== hero).forEach(c => adv.appendChild(c));
+      setup.appendChild(adv);
       const nav = document.createElement('nav');
       nav.id = 'tabbar';
       const tabs = [['\u2699\ufe0f', 'Setup'], ['\u2795', 'Create'], ['📋', 'Rules'], ['📡', 'Logs']];
@@ -1559,7 +1582,7 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if path == "/health":
-            self._json(200, {"ok": True, "service": "srking-ig-comment-dm", "version": 6, "db": DB_PATH})
+            self._json(200, {"ok": True, "service": "srking-ig-comment-dm", "version": 7, "db": DB_PATH})
             return
 
         if path == "/manifest.json":
@@ -1588,15 +1611,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(401, {"error": "Unauthorized"})
                 return
             redirect_uri = public_base(self) + "/auth/callback"
-            if not get_cfg("IG_APP_ID") or not (get_cfg("IG_APP_SECRET") or get_cfg("META_APP_SECRET")):
-                self._json(400, {"error": "Pehle Settings mein IG_APP_ID aur IG_APP_SECRET (Instagram app ID/secret) save karo."})
+            if not get_cfg("META_APP_SECRET"):
+                self._json(400, {"error": "META_APP_SECRET saved nahi hai - Settings mein ek baar daalo."})
+                return
+            app_id = get_cfg("META_APP_ID") or derive_app_id()
+            if not app_id:
+                self._json(400, {"error": "App ID auto-detect nahi ho paya. Ek baar Meta App ID daalo (App settings > Basic > App ID); secret pehle se saved hai."})
                 return
             import secrets as _sec
             st = _sec.token_urlsafe(16)
             OAUTH_STATES[st] = time.time()
-            url = "https://www.instagram.com/oauth/authorize?" + urllib.parse.urlencode({
-                "force_reauth": "true", "client_id": get_cfg("IG_APP_ID"), "redirect_uri": redirect_uri,
-                "response_type": "code", "scope": IG_SCOPES, "state": st})
+            url = f"https://www.facebook.com/{FB_VER}/dialog/oauth?" + urllib.parse.urlencode({
+                "client_id": app_id, "redirect_uri": redirect_uri, "response_type": "code", "state": st, "scope": FB_SCOPES})
             self._json(200, {"url": url, "redirect_uri": redirect_uri})
             return
 
@@ -1628,7 +1654,8 @@ class Handler(BaseHTTPRequestHandler):
                     "graph_host": get_cfg("IG_GRAPH_HOST"),
                     "own_username": get_cfg("IG_OWN_USERNAME"),
                     "signature_check": bool(get_cfg("META_APP_SECRET") or get_cfg("IG_APP_SECRET")),
-                    "app_id": get_cfg("IG_APP_ID"),
+                    "app_id": get_cfg("META_APP_ID"),
+                    "token_kind": get_cfg("IG_TOKEN_KIND"),
                     "app_secret_set": bool(get_cfg("IG_APP_SECRET") or get_cfg("META_APP_SECRET")),
                     "redirect_uri": public_base(self) + "/auth/callback",
                     "token_days_left": (int((int(get_cfg("IG_TOKEN_EXPIRES") or 0) - time.time()) / 86400) if get_cfg("IG_TOKEN_EXPIRES") else None),
@@ -1805,7 +1832,7 @@ def main():
     init_db()
     threading.Thread(target=token_refresher, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"[SRKingIGDM] Running v6 on http://127.0.0.1:{PORT}/ (DB: {DB_PATH})", flush=True)
+    print(f"[SRKingIGDM] Running v7 on http://127.0.0.1:{PORT}/ (DB: {DB_PATH})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
