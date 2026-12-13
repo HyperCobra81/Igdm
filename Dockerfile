@@ -5,7 +5,7 @@ ENV PYTHONUNBUFFERED=1 \
     DATA_DIR=/data
 
 WORKDIR /app
-COPY config.py db.py meta_api.py engine.py ui.py server.py ./
+COPY config.py db.py email_otp.py meta_api.py engine.py ui.py server.py ./
 
 RUN mkdir -p /data
 VOLUME ["/data"]

@@ -1,159 +1,221 @@
-#!/usr/bin/env python3
-"""
-SR KING Comment-to-DM Auto-Reply Engine v10 (Production Web App Edition)
-- 100% Python 3.11 stdlib (Zero external pip dependencies; Hostless.cloud / Docker / Termux ready)
-- Modular architecture: config.py, db.py, meta_api.py, engine.py, ui.py, server.py
-- Bounded ThreadPoolExecutor webhook processing + graceful SIGTERM/SIGINT shutdown
-- Complete Meta / Facebook Unified Login Compliance endpoints:
-  - /auth/callback, /auth/deauthorize, /webhook, /privacy, /terms, /data-deletion
-"""
+"""HTTP Server (ThreadingHTTPServer) for SR KING IG Comment-to-DM v11 (Multi-User + Mobile API)."""
 
-import hmac
-import html
+import html as html_lib
 import json
 import os
-import re
 import secrets
 import signal
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
 
 import config
 import db
+import email_otp
 import engine
 import meta_api
 import ui
 
-AUTH_FAILS: dict[str, list[float]] = {}
-AUTH_LOCK = threading.Lock()
-WEBHOOK_POOL = ThreadPoolExecutor(max_workers=config.WEBHOOK_MAX_WORKERS, thread_name_prefix="igdm-hook")
+# Per-IP sliding-window rate limiter for auth & webhook endpoints
+RATE_LOCK = threading.Lock()
+RATE_BUCKETS: dict[str, list[float]] = {}
 STOP_EVENT = threading.Event()
 
 
-def public_base(handler: BaseHTTPRequestHandler) -> str:
-    env = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
-    if env and re.fullmatch(r"https?://[a-zA-Z0-9.-]+(?::\d{1,5})?", env):
-        return env
-    raw_host = (handler.headers.get("X-Forwarded-Host") or handler.headers.get("Host") or "localhost").split(",")[0].strip()
-    host = raw_host if re.fullmatch(r"[a-zA-Z0-9.-]+(?::\d{1,5})?", raw_host) else "localhost"
-    raw_proto = (
-        handler.headers.get("X-Forwarded-Proto")
-        or ("http" if host.startswith(("localhost", "127.")) else "https")
-    ).split(",")[0].strip().lower()
-    proto = raw_proto if raw_proto in ("http", "https") else "https"
-    return f"{proto}://{host}"
+def _rate_allow(key: str, limit: int, window_sec: int) -> bool:
+    now = time.time()
+    with RATE_LOCK:
+        arr = [t for t in RATE_BUCKETS.get(key, []) if now - t < window_sec]
+        if len(arr) >= limit:
+            RATE_BUCKETS[key] = arr
+            return False
+        arr.append(now)
+        RATE_BUCKETS[key] = arr
+        if len(RATE_BUCKETS) > 1000:
+            stale = [k for k, v in RATE_BUCKETS.items() if not v or now - v[-1] > 300]
+            for k in stale:
+                RATE_BUCKETS.pop(k, None)
+        return True
 
 
-def client_ip(handler: BaseHTTPRequestHandler) -> str:
-    cf_ip = (handler.headers.get("CF-Connecting-IP") or "").strip()
-    if cf_ip:
-        return cf_ip[:64]
-    xff = (handler.headers.get("X-Forwarded-For") or "").strip()
-    if xff:
-        return xff.split(",")[0].strip()[:64]
-    return (handler.client_address[0] if handler.client_address else "unknown")[:64]
+def _activation_info() -> dict:
+    admin_uname = (db.get_cfg("IG_OWN_USERNAME") or "srking5306").lstrip("@")
+    dm_text = db.get_cfg("ACTIVATION_DM_TEXT") or config.DEFAULT_ACTIVATION_DM_TEXT
+    dm_url = f"https://ig.me/m/{urllib.parse.quote(admin_uname)}?text={urllib.parse.quote(dm_text)}"
+    return {
+        "admin_ig_username": admin_uname,
+        "activation_dm_text": dm_text,
+        "activation_dm_url": dm_url,
+        "admin_profile_url": f"https://instagram.com/{urllib.parse.quote(admin_uname)}",
+    }
+
+
+def _serialize_mobile_user(u: dict) -> dict:
+    ig_uid = u.get("ig_user_id") or ""
+    stats = db.get_user_stats(int(u["id"]), ig_uid)
+    return {
+        "id": int(u["id"]),
+        "email": u["email"],
+        "ig_connected": bool(ig_uid and u.get("ig_access_token")),
+        "ig_user_id": ig_uid,
+        "ig_username": u.get("ig_username") or "",
+        "follow_verified": bool(u.get("follow_verified")),
+        "automation_paused": bool(u.get("automation_paused")),
+        "stats": stats,
+        **_activation_info(),
+    }
+
+
+def _mobile_oauth_landing_html(ok: bool, message: str, deep_link: str) -> str:
+    safe_msg = html_lib.escape(message)
+    safe_link = html_lib.escape(deep_link, quote=True)
+    title = "Instagram Connected" if ok else "Connection Failed"
+    status_color = "#16a34a" if ok else "#dc2626"
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{title}</title>"
+        "<style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
+        "background:#f9fafb;color:#111827;display:flex;align-items:center;justify-content:center;"
+        "min-height:100vh;margin:0;padding:20px;}"
+        ".card{background:#fff;border:1px solid #e5e7eb;border-radius:16px;padding:28px;max-width:380px;"
+        "width:100%;text-align:center;box-shadow:0 10px 25px rgba(0,0,0,.06);}"
+        f"h1{{font-size:20px;margin:0 0 10px;color:{status_color};}}"
+        "p{font-size:14px;color:#4b5563;margin:0 0 22px;line-height:1.5;}"
+        "a.btn{display:inline-block;background:#111827;color:#fff;text-decoration:none;"
+        "padding:12px 22px;border-radius:10px;font-weight:600;font-size:14px;}</style></head><body>"
+        f"<div class='card'><h1>{title}</h1><p>{safe_msg}</p>"
+        f"<a class='btn' href='{safe_link}'>Return to App</a></div>"
+        f"<script>setTimeout(function(){{window.location.href={json.dumps(deep_link)};}},300);</script>"
+        "</body></html>"
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, fmt, *args):
-        sys.stdout.write(f"[SRKingIGDM] {client_ip(self)} - {fmt % args}\n")
+        sys.stdout.write(f"[IGDM-v{config.VERSION}] {self.address_string()} - {fmt % args}\n")
         sys.stdout.flush()
 
-    def _send(self, status: int, ctype: str, body: bytes, extra_headers: dict[str, str] | None = None):
-        self.send_response(status)
+    def _client_ip(self) -> str:
+        xff = self.headers.get("X-Forwarded-For", "")
+        if xff:
+            return xff.split(",")[0].strip()
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8", extra_headers: dict | None = None):
+        self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
-        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-        if ctype.startswith("text/html"):
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' https: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
-            )
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Admin-Pin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, status: int, obj: dict, extra_headers: dict[str, str] | None = None):
-        self._send(status, "application/json; charset=utf-8", json.dumps(obj).encode("utf-8"), extra_headers=extra_headers)
+    def _json(self, code: int, obj: dict | list):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
-    def _require_auth(self) -> bool:
-        """Validate X-Admin-Pin with per-client IP rate limiting (12 fails / 60s -> 429)."""
-        ip = client_ip(self)
-        now = time.time()
-        with AUTH_LOCK:
-            if len(AUTH_FAILS) > 500:
-                stale = [k for k, v in AUTH_FAILS.items() if not v or now - v[-1] >= 60]
-                for k in stale:
-                    AUTH_FAILS.pop(k, None)
-            recent = [t for t in AUTH_FAILS.get(ip, []) if now - t < 60]
-            if len(recent) >= 12:
-                AUTH_FAILS[ip] = recent
-                retry_after = max(1, int(60 - (now - recent[0])))
-                self._json(429, {"error": f"Too many PIN attempts. Try again in {retry_after}s."}, {"Retry-After": str(retry_after)})
-                return False
+    def _html(self, code: int, html_str: str):
+        self._send(code, html_str.encode("utf-8"), "text/html; charset=utf-8")
 
-        pin = (self.headers.get("X-Admin-Pin") or "").strip()
-        expected = db.get_cfg("ADMIN_PIN") or "5306"
-        ok = hmac.compare_digest(pin, expected)
-        with AUTH_LOCK:
-            if ok:
-                AUTH_FAILS.pop(ip, None)
-            else:
-                recent = [t for t in AUTH_FAILS.get(ip, []) if now - t < 60]
-                recent.append(now)
-                AUTH_FAILS[ip] = recent
-        if not ok:
-            self._json(401, {"error": "Invalid PIN"})
+    def _redirect(self, location: str):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _read_raw(self) -> bytes | None:
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            n = int(raw_len)
+        except ValueError:
+            self._json(400, {"error": "Invalid Content-Length"})
+            return None
+        if n < 0 or n > config.MAX_BODY_BYTES:
+            self._json(413, {"error": f"Payload exceeds {config.MAX_BODY_BYTES} byte limit"})
+            return None
+        return self.rfile.read(n) if n > 0 else b""
+
+    def _read_json(self) -> dict | None:
+        raw = self._read_raw()
+        if raw is None:
+            return None
+        if not raw:
+            return {}
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            if not isinstance(obj, dict):
+                self._json(400, {"error": "JSON body must be an object"})
+                return None
+            return obj
+        except Exception:
+            self._json(400, {"error": "Malformed JSON body"})
+            return None
+
+    def _check_admin_pin(self) -> bool:
+        expected = db.get_cfg("ADMIN_PIN", "5306")
+        if not expected:
+            return True
+        provided = self.headers.get("X-Admin-Pin", "")
+        if not provided:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            provided = (qs.get("pin") or [""])[0]
+        if secrets.compare_digest(provided, expected):
+            return True
+        self._json(401, {"error": "Invalid or missing Admin PIN"})
+        return False
+
+    def _get_bearer_token(self) -> str:
+        auth = self.headers.get("Authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return ""
+
+    def _require_mobile_user(self) -> dict | None:
+        tok = self._get_bearer_token()
+        if not tok:
+            self._json(401, {"error": "Sign in required", "code": "UNAUTHORIZED"})
+            return None
+        u = db.get_user_by_session_token(tok)
+        if not u:
+            self._json(401, {"error": "Session expired. Please sign in again.", "code": "SESSION_EXPIRED"})
+            return None
+        return u
+
+    def _require_verified_ig(self, u: dict) -> bool:
+        if not u.get("ig_user_id") or not u.get("ig_access_token"):
+            self._json(403, {"error": "Connect your Instagram account first.", "code": "IG_NOT_CONNECTED"})
+            return False
+        if not u.get("follow_verified"):
+            self._json(403, {
+                "error": "Follow admin on Instagram and send the verification DM to unlock setup.",
+                "code": "FOLLOW_REQUIRED",
+                **_activation_info(),
+            })
             return False
         return True
 
-    def _read_body(self) -> bytes:
-        try:
-            length = int(self.headers.get("Content-Length") or "0")
-        except ValueError:
-            length = 0
-        if length <= 0:
-            return b""
-        return self.rfile.read(min(length, config.MAX_BODY_BYTES))
+    def do_OPTIONS(self):
+        self._send(204, b"")
 
-    def _parse_json_dict(self, raw: bytes) -> dict | None:
-        try:
-            d = json.loads(raw.decode("utf-8") or "{}")
-            if isinstance(d, dict):
-                return d
-        except Exception:
-            pass
-        self._json(400, {"error": "Invalid JSON body"})
-        return None
-
-    def _extract_signed_request(self, raw: bytes) -> str:
-        ctype = (self.headers.get("Content-Type") or "").lower()
-        text = raw.decode("utf-8", errors="replace")
-        if "application/json" in ctype:
-            try:
-                obj = json.loads(text or "{}")
-                if isinstance(obj, dict):
-                    return str(obj.get("signed_request") or "")
-            except Exception:
-                return ""
-        form = parse_qs(text)
-        return (form.get("signed_request") or [""])[0]
-
+    # ------------------------------------------------------------------
+    # GET ROUTES
+    # ------------------------------------------------------------------
     def do_GET(self):
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
-        qs = parse_qs(parsed.query)
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/health":
             self._json(200, {
@@ -162,448 +224,660 @@ class Handler(BaseHTTPRequestHandler):
                 "version": config.VERSION,
                 "uptime_sec": int(time.time() - config.START_TIME),
                 "maintenance_mode": db.get_cfg("MAINTENANCE_MODE") == "1",
-                "persistent_db": db.is_persistent_db(),
+                "db": db.get_db_stats(),
             })
             return
 
+        # ---- Public Mobile App Config (Force Update + Activation Info) ----
+        if path == "/api/mobile/app-config":
+            self._json(200, {
+                "ok": True,
+                "server_version": config.VERSION,
+                "min_version_code": config.safe_int(db.get_cfg("APP_MIN_VERSION_CODE"), 1),
+                "latest_version_name": db.get_cfg("APP_LATEST_VERSION_NAME") or "1.0.0",
+                "github_repo": db.get_cfg("APP_GITHUB_REPO") or "",
+                "deep_link_scheme": config.sanitize_scheme(db.get_cfg("APP_DEEP_LINK_SCHEME")),
+                **_activation_info(),
+            })
+            return
+
+        # ---- Authenticated Mobile App GET Routes ----
+        if path == "/api/mobile/me":
+            u = self._require_mobile_user()
+            if u:
+                self._json(200, {"ok": True, "user": _serialize_mobile_user(u)})
+            return
+
+        if path == "/api/mobile/ig/connect-url":
+            u = self._require_mobile_user()
+            if not u:
+                return
+            redirect_uri = f"{db.get_cfg('PUBLIC_URL')}/auth/callback"
+            ok, url_or_err = meta_api.build_oauth_url(redirect_uri, user_id=int(u["id"]), source="mobile")
+            if ok:
+                self._json(200, {"ok": True, "url": url_or_err})
+            else:
+                self._json(400, {"error": url_or_err})
+            return
+
+        if path == "/api/mobile/reels":
+            u = self._require_mobile_user()
+            if not u:
+                return
+            if not u.get("ig_access_token"):
+                self._json(400, {"error": "Connect your Instagram account first.", "code": "IG_NOT_CONNECTED"})
+                return
+            limit = max(1, min(50, config.safe_int((qs.get("limit") or ["30"])[0], 30)))
+            group = (qs.get("group") or ["1"])[0] != "0"
+            ok, data = meta_api.fetch_instagram_reels(
+                limit=limit,
+                group_pairs=group,
+                access_token=u["ig_access_token"],
+                ig_user_id=u["ig_user_id"],
+                graph_host=u.get("ig_graph_host") or "graph.facebook.com",
+            )
+            if not ok:
+                self._json(400, {"error": data})
+                return
+            # Attach matching rule summary per reel for instant toggle/status display
+            user_rules = db.list_rules(user_id=int(u["id"]))
+            for item in data:
+                item_ids = set(item.get("ids") or [item["id"]])
+                matched = []
+                for r in user_rules:
+                    r_ids = {x.strip() for x in (r["media_id"] or "").split(",") if x.strip()}
+                    if r_ids & item_ids:
+                        matched.append({
+                            "id": r["id"],
+                            "keyword": r["keyword"],
+                            "enabled": bool(r["enabled"]),
+                            "hit_count": r["hit_count"],
+                        })
+                item["rules"] = matched
+                item["has_active_rule"] = any(x["enabled"] for x in matched)
+            self._json(200, {"ok": True, "reels": data})
+            return
+
+        if path == "/api/mobile/rules":
+            u = self._require_mobile_user()
+            if u:
+                self._json(200, {"ok": True, "rules": db.list_rules(user_id=int(u["id"]))})
+            return
+
+        if path == "/api/mobile/logs":
+            u = self._require_mobile_user()
+            if u:
+                lim = max(1, min(100, config.safe_int((qs.get("limit") or ["40"])[0], 40)))
+                self._json(200, {"ok": True, "logs": db.list_logs(limit=lim, owner_ig_id=u.get("ig_user_id") or "")})
+            return
+
+        if path == "/api/mobile/chats":
+            u = self._require_mobile_user()
+            if u:
+                chats = db.get_latest_chats(u.get("ig_user_id") or "", max_chats=5, max_messages_per_chat=25)
+                self._json(200, {"ok": True, "chats": chats})
+            return
+
+        # ---- Legacy v10 Web / Compliance / OAuth / Webhook Routes ----
         if path == "/manifest.json":
-            self._send(200, "application/manifest+json", ui.MANIFEST.encode("utf-8"))
+            self._send(200, ui.MANIFEST.encode("utf-8"), "application/manifest+json; charset=utf-8")
             return
 
         if path == "/icon.svg":
-            self._send(200, "image/svg+xml", ui.ICON_SVG.encode("utf-8"))
+            self._send(200, ui.ICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8")
             return
 
         if path == "/privacy":
             page = ui.render_legal_page("Privacy Policy", "Effective Date: December 2026 | Domain: ig.srkings.in", ui.PRIVACY_BODY)
-            self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+            self._html(200, page)
             return
 
         if path == "/terms":
             page = ui.render_legal_page("Terms of Service", "Effective Date: December 2026 | Domain: ig.srkings.in", ui.TERMS_BODY)
-            self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+            self._html(200, page)
             return
 
         if path == "/data-deletion":
             code = (qs.get("code") or [""])[0].strip()
-            status_block = ""
-            if code:
-                row = db.get_deletion_request(code)
-                if row:
-                    status_block = (
-                        f'<div style="padding:14px 16px;border-radius:4px;border:1px solid rgba(34,197,94,.4);background:rgba(34,197,94,.1);margin-bottom:18px;">'
-                        f'<strong>Deletion Request Status:</strong> {html.escape(row["status"])}<br/>'
-                        f'<code>Code: {html.escape(row["code"])}</code> &bull; {html.escape(row["created_at"])}</div>'
-                    )
-                else:
-                    status_block = (
-                        f'<div style="padding:14px 16px;border-radius:4px;border:1px solid rgba(245,158,11,.4);background:rgba(245,158,11,.1);margin-bottom:18px;">'
-                        f'Confirmation code <code>{html.escape(code)}</code> was not found or has already been purged.</div>'
-                    )
-            body = status_block + """
-<p>SR KING IG Automation (<code>ig.srkings.in</code>) respects your right to remove your Facebook and Instagram data at any time.</p>
-<h2>How to Delete Your Data</h2>
-<ol>
-  <li>Open your <strong>Facebook Account Settings &rarr; Security and Login &rarr; Business Integrations</strong>.</li>
-  <li>Select <strong>SR KING IG Automation</strong> and click <strong>Remove</strong>.</li>
-  <li>Meta will automatically call our <code>POST /data-deletion</code> callback, which deletes all pending unlock records for your user ID and returns a confirmation code you can verify on this page.</li>
-</ol>
-<h2>Manual Deletion</h2>
-<p>Site administrators can also remove all stored tokens, rules, and logs directly from the self-hosted dashboard or by clearing the SQLite database volume.</p>
-"""
+            rec = db.get_deletion_request(code) if code else None
+            if code and rec:
+                body = (
+                    f"<p><strong>Confirmation Code:</strong> <code>{html_lib.escape(code)}</code></p>"
+                    f"<p><strong>Status:</strong> {html_lib.escape(rec['status'])}</p>"
+                    "<p>All Instagram automation records associated with your account have been permanently removed.</p>"
+                )
+            elif code:
+                body = f"<p>No deletion request found for code <code>{html_lib.escape(code)}</code>.</p>"
+            else:
+                body = (
+                    "<p>To delete your data, remove this app from Instagram Settings &gt; Apps and Websites, "
+                    "or disconnect your account inside the app. Meta will automatically trigger our deletion endpoint.</p>"
+                )
             page = ui.render_legal_page("User Data Deletion Instructions", "Meta Platform Data Deletion Compliance | ig.srkings.in", body)
-            self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+            self._html(200, page)
             return
 
         if path == "/auth/deauthorize":
-            self._json(200, {"ok": True, "endpoint": "deauthorize", "status": "ready"})
+            self._json(200, {"ok": True, "endpoint": "deauthorize", "method": "POST signed_request"})
             return
 
         if path == "/auth/callback":
-            code = ((qs.get("code") or [""])[0]).split("#")[0]
-            st = (qs.get("state") or [""])[0]
             err = (qs.get("error_description") or qs.get("error") or [""])[0]
-            born = meta_api.consume_oauth_state(st)
-            if err or not code:
-                page = ui.render_callback_page(6, "error", "Connect Cancelled or Failed", err or "Authorization code not received.", False)
-            elif not born or time.time() - born > 600:
-                page = ui.render_callback_page(6, "expired", "Authorization Link Expired", "Please return to the dashboard and click Connect Instagram again.", False)
-            else:
-                ok, msg = meta_api.complete_oauth(code, public_base(self) + "/auth/callback")
-                if ok:
-                    page = ui.render_callback_page(2, "ok", f"Connected {msg}", "Webhook subscribed. Redirecting to dashboard...", True)
+            code = (qs.get("code") or [""])[0]
+            state = (qs.get("state") or [""])[0]
+            state_info = meta_api.consume_oauth_state(state) if state else None
+            scheme = config.sanitize_scheme(db.get_cfg("APP_DEEP_LINK_SCHEME"))
+
+            if err:
+                if state_info and state_info.get("source") == "mobile":
+                    dl = f"{scheme}://oauth?ok=0&error={urllib.parse.quote(err[:160])}"
+                    self._html(200, _mobile_oauth_landing_html(False, err[:160], dl))
                 else:
-                    page = ui.render_callback_page(30, "error", "Connect Failed", msg, False)
-            self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+                    self._redirect("/?oauth_err=" + urllib.parse.quote(err[:160]))
+                return
+
+            if not code or not state_info:
+                msg = "Login session expired. Go back to the app and try again."
+                self._html(200, _mobile_oauth_landing_html(False, msg, f"{scheme}://oauth?ok=0&error=expired"))
+                return
+
+            redirect_uri = f"{db.get_cfg('PUBLIC_URL')}/auth/callback"
+            uid = int(state_info.get("user_id") or 0)
+            ok, msg = meta_api.complete_oauth(code, redirect_uri, user_id=uid)
+
+            if state_info.get("source") == "mobile":
+                if ok:
+                    dl = f"{scheme}://oauth?ok=1&account={urllib.parse.quote(msg)}"
+                    self._html(200, _mobile_oauth_landing_html(True, f"Connected {msg}. Returning to app...", dl))
+                else:
+                    dl = f"{scheme}://oauth?ok=0&error={urllib.parse.quote(msg[:180])}"
+                    self._html(200, _mobile_oauth_landing_html(False, msg[:180], dl))
+                return
+
+            if ok:
+                self._redirect("/?connected=" + urllib.parse.quote(msg))
+            else:
+                self._redirect("/?oauth_err=" + urllib.parse.quote(msg[:180]))
             return
 
         if path == "/webhook":
             mode = (qs.get("hub.mode") or [""])[0]
             token = (qs.get("hub.verify_token") or [""])[0]
             challenge = (qs.get("hub.challenge") or [""])[0]
-            if mode == "subscribe" and hmac.compare_digest(token, db.get_cfg("WEBHOOK_VERIFY_TOKEN")):
-                self._send(200, "text/plain; charset=utf-8", challenge.encode("utf-8"))
+            if mode == "subscribe" and secrets.compare_digest(token, db.get_cfg("WEBHOOK_VERIFY_TOKEN")):
+                self._send(200, challenge.encode("utf-8"), "text/plain; charset=utf-8")
             else:
-                self._send(403, "text/plain; charset=utf-8", b"Forbidden")
+                self._send(403, b"Forbidden", "text/plain; charset=utf-8")
             return
 
         if path == "/api/connect/url":
-            if not self._require_auth():
+            if not self._check_admin_pin():
                 return
-            redirect_uri = public_base(self) + "/auth/callback"
-            ok, url_or_err = meta_api.build_oauth_url(redirect_uri)
-            if not ok:
+            redirect_uri = f"{db.get_cfg('PUBLIC_URL')}/auth/callback"
+            ok, url_or_err = meta_api.build_oauth_url(redirect_uri, user_id=0, source="web")
+            if ok:
+                self._json(200, {"ok": True, "url": url_or_err})
+            else:
                 self._json(400, {"error": url_or_err})
-                return
-            self._json(200, {"url": url_or_err, "redirect_uri": redirect_uri})
             return
 
         if path == "/api/state":
-            if not self._require_auth():
+            if not self._check_admin_pin():
                 return
             cfg = db.get_all_cfg()
-            rules = db.list_rules()
-            logs = db.list_logs(limit=100)
-            exp = config.safe_int(cfg.get("IG_TOKEN_EXPIRES"), 0)
+            masked = {
+                k: ("••••••••" + v[-4:] if (k in config.SECRET_KEYS and len(v) > 4) else ("••••" if k in config.SECRET_KEYS and v else v))
+                for k, v in cfg.items()
+            }
+            exp_ts = config.safe_int(cfg.get("IG_TOKEN_EXPIRES"), 0)
+            days_left = max(0, int((exp_ts - time.time()) / 86400)) if exp_ts else None
             self._json(200, {
-                "env": {
-                    "version": config.VERSION,
-                    "token_set": bool(cfg.get("IG_ACCESS_TOKEN")),
-                    "user_id_set": bool(cfg.get("IG_USER_ID")),
-                    "user_id": cfg.get("IG_USER_ID", ""),
-                    "verify_token": cfg.get("WEBHOOK_VERIFY_TOKEN", ""),
-                    "graph_host": meta_api.get_graph_host(),
-                    "graph_version": meta_api.get_graph_version(),
-                    "own_username": cfg.get("IG_OWN_USERNAME", ""),
-                    "signature_check": bool(cfg.get("META_APP_SECRET") or cfg.get("IG_APP_SECRET")),
-                    "app_id": cfg.get("META_APP_ID", ""),
-                    "login_config_id": cfg.get("META_LOGIN_CONFIG_ID", ""),
-                    "token_kind": cfg.get("IG_TOKEN_KIND", ""),
-                    "app_secret_set": bool(cfg.get("IG_APP_SECRET") or cfg.get("META_APP_SECRET")),
-                    "redirect_uri": public_base(self) + "/auth/callback",
-                    "token_days_left": int((exp - time.time()) / 86400) if exp > 0 else None,
-                    "persistent_db": db.is_persistent_db(),
-                    "maintenance_mode": cfg.get("MAINTENANCE_MODE") == "1",
-                    "default_pin_warning": cfg.get("ADMIN_PIN", "") in ("", "5306", "CHANGE_THIS_TO_A_PRIVATE_PIN"),
-                },
-                "rules": rules,
-                "logs": logs,
+                "version": config.VERSION,
+                "config": masked,
+                "has_token": bool(cfg.get("IG_ACCESS_TOKEN")),
+                "has_app_secret": bool(cfg.get("META_APP_SECRET") or cfg.get("IG_APP_SECRET")),
+                "token_kind": cfg.get("IG_TOKEN_KIND", "system_user"),
+                "token_days_left": days_left,
+                "maintenance_mode": cfg.get("MAINTENANCE_MODE") == "1",
+                "default_pin_warning": cfg.get("ADMIN_PIN") in ("", "5306", "CHANGE_THIS_TO_A_PRIVATE_PIN"),
+                "db_stats": db.get_db_stats(),
+                "rules": db.list_rules(),
+                "logs": db.list_logs(80),
             })
             return
 
         if path == "/api/diagnostics":
-            if not self._require_auth():
+            if not self._check_admin_pin():
                 return
             self._json(200, meta_api.run_live_diagnostics())
             return
 
         if path == "/api/reels":
-            if not self._require_auth():
+            if not self._check_admin_pin():
                 return
+            limit = max(1, min(50, config.safe_int((qs.get("limit") or ["30"])[0], 30)))
             group = (qs.get("group") or ["1"])[0] != "0"
-            ok, data = meta_api.fetch_instagram_reels(limit=30, group_pairs=group)
-            if not ok:
-                self._json(400, {"error": str(data)})
-                return
-            self._json(200, {"ok": True, "items": data})
+            ok, data = meta_api.fetch_instagram_reels(limit=limit, group_pairs=group)
+            if ok:
+                self._json(200, {"ok": True, "reels": data})
+            else:
+                self._json(400, {"error": data})
             return
 
         if path == "/api/rules/export":
-            if not self._require_auth():
+            if not self._check_admin_pin():
                 return
-            rules = db.list_rules()
-            exportable = [
-                {
-                    "keyword": r["keyword"],
-                    "media_id": r["media_id"],
-                    "media_label": r["media_label"],
-                    "media_thumb": r["media_thumb"],
-                    "media_permalink": r["media_permalink"],
-                    "dm_text": r["dm_text"],
-                    "public_reply": r["public_reply"],
-                    "require_follow": r["require_follow"],
-                    "follow_prompt": r["follow_prompt"],
-                    "enabled": r["enabled"],
-                }
-                for r in rules
-            ]
-            self._json(200, {"ok": True, "version": config.VERSION, "rules": exportable})
+            payload = {
+                "exported_at": int(time.time()),
+                "version": config.VERSION,
+                "rules": db.list_rules(),
+            }
+            self._send(
+                200,
+                json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8"),
+                "application/json; charset=utf-8",
+                extra_headers={"Content-Disposition": 'attachment; filename="srking-igdm-rules.json"'},
+            )
             return
 
-        if path == "/":
-            self._send(200, "text/html; charset=utf-8", ui.render_dashboard_html().encode("utf-8"))
+        if path in ("/", "/index.html"):
+            self._html(200, ui.render_dashboard_html())
             return
 
-        self._send(404, "text/plain; charset=utf-8", b"Not Found")
+        self._json(404, {"error": "Not found"})
 
+    # ------------------------------------------------------------------
+    # POST ROUTES
+    # ------------------------------------------------------------------
     def do_POST(self):
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
-        raw = self._read_body()
+        path = urllib.parse.urlparse(self.path).path
 
-        if path == "/data-deletion":
-            sr = self._extract_signed_request(raw)
-            ok, info = meta_api.parse_signed_request(sr)
-            if not ok:
-                self._json(400, {"error": str(info)})
+        # ---- Mobile Auth: Send OTP ----
+        if path == "/api/mobile/auth/otp/send":
+            ip = self._client_ip()
+            if not _rate_allow(f"otp_send:{ip}", limit=10, window_sec=300):
+                self._json(429, {"error": "Too many requests. Try again in a few minutes."})
                 return
-            uid = str(info.get("user_id") or "")
-            code = "del_" + secrets.token_hex(8)
-            db.record_deletion_request(code, uid)
-            db.add_log("meta-privacy", "", "", "-", "DATA_DELETED", f"code={code} user_id={uid or 'unknown'}")
-            self._json(200, {"url": f"{public_base(self)}/data-deletion?code={code}", "confirmation_code": code})
+            data = self._read_json()
+            if data is None:
+                return
+            email = config.sanitize_email(data.get("email", ""))
+            if not email:
+                self._json(400, {"error": "Enter a valid Gmail or email address."})
+                return
+            ok, code_or_err = db.create_email_otp(email)
+            if not ok:
+                self._json(429, {"error": code_or_err})
+                return
+            sent_ok, detail = email_otp.send_otp_email(email, code_or_err)
+            if not sent_ok:
+                self._json(500, {"error": "Could not send verification email.", "detail": detail[:180]})
+                return
+            resp = {"ok": True, "message": f"6-digit code sent to {email}"}
+            if detail == "DEV_OTP_ECHO":
+                resp["dev_code"] = code_or_err
+            self._json(200, resp)
             return
 
-        if path == "/auth/deauthorize":
-            sr = self._extract_signed_request(raw)
-            ok, info = meta_api.parse_signed_request(sr)
-            if not ok:
-                self._json(400, {"error": str(info)})
+        # ---- Mobile Auth: Verify OTP ----
+        if path == "/api/mobile/auth/otp/verify":
+            ip = self._client_ip()
+            if not _rate_allow(f"otp_verify:{ip}", limit=20, window_sec=300):
+                self._json(429, {"error": "Too many attempts. Try again later."})
                 return
-            uid = str(info.get("user_id") or "")
-            if uid and uid == db.get_cfg("IG_USER_ID"):
-                db.set_cfg({"IG_ACCESS_TOKEN": "", "IG_TOKEN_KIND": ""})
-            db.add_log("meta-auth", "", "", "-", "DEAUTHORIZED", f"user_id={uid or 'unknown'}")
-            self._json(200, {"ok": True, "deauthorized": True})
+            data = self._read_json()
+            if data is None:
+                return
+            email = config.sanitize_email(data.get("email", ""))
+            code = str(data.get("code") or "").strip()
+            device_name = str(data.get("device_name") or "").strip()[:80]
+            ok, msg = db.verify_email_otp(email, code)
+            if not ok:
+                self._json(400, {"error": msg})
+                return
+            u = db.get_or_create_user_by_email(email)
+            token = db.create_session(int(u["id"]), device_name=device_name)
+            self._json(200, {"ok": True, "token": token, "user": _serialize_mobile_user(u)})
             return
 
+        # ---- Mobile Auth: Logout ----
+        if path == "/api/mobile/auth/logout":
+            tok = self._get_bearer_token()
+            if tok:
+                db.revoke_session(tok)
+            self._json(200, {"ok": True})
+            return
+
+        # ---- Mobile: Disconnect IG ----
+        if path == "/api/mobile/ig/disconnect":
+            u = self._require_mobile_user()
+            if not u:
+                return
+            db.disconnect_user_instagram(int(u["id"]))
+            u2 = db.get_user_by_id(int(u["id"])) or u
+            self._json(200, {"ok": True, "user": _serialize_mobile_user(u2)})
+            return
+
+        # ---- Mobile: Master Pause Switch ----
+        if path == "/api/mobile/pause":
+            u = self._require_mobile_user()
+            if not u:
+                return
+            data = self._read_json()
+            if data is None:
+                return
+            paused = bool(data.get("paused"))
+            db.set_user_paused(int(u["id"]), paused)
+            self._json(200, {"ok": True, "automation_paused": paused})
+            return
+
+        # ---- Mobile: Create / Update Rule ----
+        if path == "/api/mobile/rules":
+            u = self._require_mobile_user()
+            if not u or not self._require_verified_ig(u):
+                return
+            data = self._read_json()
+            if data is None:
+                return
+            media_id = str(data.get("media_id") or "*").strip()
+            keyword = str(data.get("keyword") or "").strip()
+            dm_text = str(data.get("dm_text") or "").strip()
+            public_reply = str(data.get("public_reply") or "").strip()
+            follow_prompt = str(data.get("follow_prompt") or "").strip()
+            require_follow = 1 if data.get("require_follow") else 0
+            enabled = 1 if data.get("enabled", True) else 0
+            media_caption = str(data.get("media_caption") or "").strip()
+            media_thumb = str(data.get("media_thumb") or "").strip()
+            if not keyword or not dm_text:
+                self._json(400, {"error": "Keyword and DM message are required."})
+                return
+            try:
+                rid = db.upsert_rule(
+                    data.get("id"),
+                    media_id,
+                    keyword,
+                    dm_text,
+                    public_reply,
+                    enabled,
+                    require_follow,
+                    follow_prompt,
+                    owner_ig_id=u["ig_user_id"],
+                    user_id=int(u["id"]),
+                    media_caption=media_caption,
+                    media_thumb=media_thumb,
+                )
+            except PermissionError:
+                self._json(404, {"error": "Rule not found."})
+                return
+            self._json(200, {"ok": True, "id": rid, "rule": db.get_rule(rid, user_id=int(u["id"]))})
+            return
+
+        # ---- Mobile: 1-Tap Per-Reel/Rule Toggle ----
+        if path.startswith("/api/mobile/rules/") and path.endswith("/toggle"):
+            u = self._require_mobile_user()
+            if not u or not self._require_verified_ig(u):
+                return
+            parts = path.strip("/").split("/")
+            # api / mobile / rules / <id> / toggle
+            if len(parts) != 5 or not parts[3].isdigit():
+                self._json(400, {"error": "Invalid rule id"})
+                return
+            data = self._read_json()
+            if data is None:
+                return
+            enabled_arg = data.get("enabled") if "enabled" in data else None
+            updated = db.toggle_rule(int(parts[3]), enabled=enabled_arg, user_id=int(u["id"]))
+            if not updated:
+                self._json(404, {"error": "Rule not found"})
+                return
+            self._json(200, {"ok": True, "rule": updated})
+            return
+
+        # ---- Mobile: Quick Test / Simulate ----
+        if path == "/api/mobile/simulate":
+            u = self._require_mobile_user()
+            if not u:
+                return
+            data = self._read_json()
+            if data is None:
+                return
+            owner = {
+                "user_id": int(u["id"]),
+                "ig_user_id": u.get("ig_user_id") or "",
+                "ig_username": u.get("ig_username") or "creator",
+                "ig_access_token": u.get("ig_access_token") or "",
+                "ig_graph_host": u.get("ig_graph_host") or "graph.facebook.com",
+                "follow_verified": bool(u.get("follow_verified")),
+                "automation_paused": bool(u.get("automation_paused")),
+                "is_admin": False,
+            }
+            res = engine.handle_comment_event(
+                f"sim_{int(time.time())}",
+                str(data.get("username") or "test_follower"),
+                str(data.get("comment_text") or "LINK"),
+                str(data.get("media_id") or "*"),
+                dry_run=True,
+                owner=owner,
+            )
+            self._json(200, res)
+            return
+
+        # ---- Mobile: Clear Logs ----
+        if path == "/api/mobile/logs/clear":
+            u = self._require_mobile_user()
+            if u:
+                db.clear_logs(owner_ig_id=u.get("ig_user_id") or "")
+                self._json(200, {"ok": True})
+            return
+
+        # ---- Meta Data Deletion / Deauthorize ----
+        if path in ("/data-deletion", "/auth/deauthorize"):
+            raw = self._read_raw()
+            if raw is None:
+                return
+            sr = ""
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            if "application/json" in ctype:
+                try:
+                    sr = str(json.loads(raw.decode("utf-8")).get("signed_request") or "")
+                except Exception:
+                    sr = ""
+            else:
+                form = urllib.parse.parse_qs(raw.decode("utf-8", errors="replace"))
+                sr = (form.get("signed_request") or [""])[0]
+
+            ok, parsed = meta_api.parse_signed_request(sr)
+            if not ok:
+                self._json(403, {"error": str(parsed)})
+                return
+            ig_uid = str(parsed.get("user_id") or "unknown")
+            removed = db.purge_user_data(ig_uid)
+            code = secrets.token_hex(8)
+            action = "DEAUTHORIZED" if path == "/auth/deauthorize" else "DATA_DELETION"
+            db.record_deletion_request(code, ig_uid, "completed")
+            db.add_log("meta-compliance", "", "", "-", action, f"Purged {removed} records for user_id={ig_uid} (code={code})")
+            if path == "/data-deletion":
+                status_url = f"{db.get_cfg('PUBLIC_URL')}/data-deletion?code={code}"
+                self._json(200, {"url": status_url, "confirmation_code": code})
+            else:
+                self._json(200, {"ok": True, "confirmation_code": code})
+            return
+
+        # ---- Meta Webhook ----
         if path == "/webhook":
+            raw = self._read_raw()
+            if raw is None:
+                return
             sig = self.headers.get("X-Hub-Signature-256", "")
             if not meta_api.verify_meta_signature(raw, sig):
+                db.add_log("meta-webhook", "", "", "-", "SIG_REJECTED", "Invalid or missing X-Hub-Signature-256")
                 self._json(403, {"error": "Invalid signature"})
                 return
             try:
-                payload = json.loads(raw.decode("utf-8") or "{}")
-            except json.JSONDecodeError:
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception:
                 self._json(400, {"error": "Invalid JSON"})
                 return
-            if not isinstance(payload, dict):
-                self._json(400, {"error": "Webhook payload must be a JSON object"})
-                return
-            self._json(200, {"ok": True, "queued": True})
-            WEBHOOK_POOL.submit(engine.process_webhook, payload)
+            threading.Thread(target=engine.process_webhook, args=(payload,), daemon=True).start()
+            self._json(200, {"ok": True})
+            return
+
+        # ---- Legacy v10 Admin Web Routes ----
+        if not self._check_admin_pin():
+            return
+
+        data = self._read_json()
+        if data is None:
             return
 
         if path == "/api/settings":
-            if not self._require_auth():
-                return
-            data = self._parse_json_dict(raw)
-            if data is None:
-                return
-            if "IG_GRAPH_HOST" in data and str(data["IG_GRAPH_HOST"]).strip():
-                host_val = str(data["IG_GRAPH_HOST"]).strip().lower().rstrip("/")
-                if host_val not in config.ALLOWED_GRAPH_HOSTS:
-                    self._json(400, {"error": "IG_GRAPH_HOST must be graph.facebook.com or graph.instagram.com"})
-                    return
-            if "IG_GRAPH_VERSION" in data and str(data["IG_GRAPH_VERSION"]).strip():
-                ver_val = str(data["IG_GRAPH_VERSION"]).strip()
-                if not config.GRAPH_VERSION_RE.fullmatch(ver_val):
-                    self._json(400, {"error": "IG_GRAPH_VERSION must match format like v27.0"})
-                    return
-            db.set_cfg(data)
+            updates = {}
+            for k in config.ALLOWED_SETTING_KEYS:
+                if k in data:
+                    val = str(data[k]).strip()
+                    if val.startswith("••••"):
+                        continue
+                    updates[k] = val
+            db.set_cfg(updates)
             self._json(200, {"ok": True})
             return
 
         if path == "/api/rules":
-            if not self._require_auth():
-                return
-            data = self._parse_json_dict(raw)
-            if data is None:
-                return
-            kw = str(data.get("keyword") or "").strip()
-            media_id = str(data.get("media_id") or "").strip()
+            media_id = str(data.get("media_id") or "*").strip()
+            keyword = str(data.get("keyword") or "").strip()
             dm_text = str(data.get("dm_text") or "").strip()
-            try:
-                require_follow = 1 if int(data.get("require_follow", 1)) else 0
-            except (TypeError, ValueError):
-                self._json(400, {"error": "require_follow must be 0 or 1"})
+            public_reply = str(data.get("public_reply") or "").strip()
+            follow_prompt = str(data.get("follow_prompt") or "").strip()
+            require_follow = 1 if data.get("require_follow") else 0
+            enabled = 1 if data.get("enabled", True) else 0
+            if not keyword or not dm_text:
+                self._json(400, {"error": "keyword and dm_text are required"})
                 return
-            if not media_id:
-                self._json(400, {"error": "Select a specific Reel (media_id required)"})
-                return
-            if not kw or not dm_text:
-                self._json(400, {"error": "keyword and dm_text required"})
-                return
-            rid = db.create_rule({
-                "keyword": kw,
-                "media_id": media_id,
-                "media_label": str(data.get("media_label") or "").strip(),
-                "media_thumb": str(data.get("media_thumb") or "").strip(),
-                "media_permalink": str(data.get("media_permalink") or "").strip(),
-                "dm_text": dm_text,
-                "public_reply": str(data.get("public_reply") or "").strip(),
-                "require_follow": require_follow,
-                "follow_prompt": str(data.get("follow_prompt") or "").strip(),
-                "enabled": 1,
-            })
+            rid = db.upsert_rule(
+                data.get("id"), media_id, keyword, dm_text, public_reply, enabled, require_follow, follow_prompt
+            )
             self._json(200, {"ok": True, "id": rid})
             return
 
         if path == "/api/rules/import":
-            if not self._require_auth():
-                return
-            data = self._parse_json_dict(raw)
-            if data is None:
-                return
             items = data.get("rules")
             if not isinstance(items, list):
-                self._json(400, {"error": "Expected a 'rules' array"})
+                self._json(400, {"error": "Expected {'rules': [...]}"})
                 return
             imported = 0
-            for item in items[:100]:
+            for item in items[:200]:
                 if not isinstance(item, dict):
                     continue
                 kw = str(item.get("keyword") or "").strip()
-                mid = str(item.get("media_id") or "").strip()
                 dm = str(item.get("dm_text") or "").strip()
-                if not kw or not mid or not dm:
+                if not kw or not dm:
                     continue
-                db.create_rule({
-                    "keyword": kw,
-                    "media_id": mid,
-                    "media_label": str(item.get("media_label") or "").strip(),
-                    "media_thumb": str(item.get("media_thumb") or "").strip(),
-                    "media_permalink": str(item.get("media_permalink") or "").strip(),
-                    "dm_text": dm,
-                    "public_reply": str(item.get("public_reply") or "").strip(),
-                    "require_follow": 1 if config.safe_int(item.get("require_follow"), 1) else 0,
-                    "follow_prompt": str(item.get("follow_prompt") or "").strip(),
-                    "enabled": 1 if config.safe_int(item.get("enabled"), 1) else 0,
-                })
+                db.upsert_rule(
+                    None,
+                    str(item.get("media_id") or "*").strip(),
+                    kw,
+                    dm,
+                    str(item.get("public_reply") or "").strip(),
+                    1 if item.get("enabled", True) else 0,
+                    1 if item.get("require_follow") else 0,
+                    str(item.get("follow_prompt") or "").strip(),
+                )
                 imported += 1
             self._json(200, {"ok": True, "imported": imported})
             return
 
         if path == "/api/logs/clear":
-            if not self._require_auth():
-                return
-            removed = db.clear_logs()
-            self._json(200, {"ok": True, "cleared": removed})
+            db.clear_logs()
+            self._json(200, {"ok": True})
             return
 
         if path == "/api/simulate":
-            if not self._require_auth():
-                return
-            data = self._parse_json_dict(raw)
-            if data is None:
-                return
             res = engine.handle_comment_event(
-                comment_id=f"sim_{int(time.time())}",
-                username=str(data.get("username") or "demo_viewer"),
-                comment_text=str(data.get("text") or "APK"),
-                media_id=str(data.get("media_id") or ""),
+                f"sim_{int(time.time())}",
+                str(data.get("username") or "test_user"),
+                str(data.get("comment_text") or "LINK"),
+                str(data.get("media_id") or "*"),
                 dry_run=True,
             )
             self._json(200, res)
             return
 
         if path == "/api/simulate/follow":
-            if not self._require_auth():
-                return
-            data = self._parse_json_dict(raw)
-            if data is None:
-                return
-            try:
-                rid = int(data.get("rule_id")) if data.get("rule_id") is not None else None
-            except (TypeError, ValueError):
-                self._json(400, {"error": "Invalid rule_id"})
-                return
+            rid = config.safe_int(data.get("rule_id"), 0) or None
             follows = bool(data.get("follows", True))
             res = engine.handle_follow_verify_event(
-                igsid="sim_viewer_igsid",
-                rule_id=rid,
+                "sim_igsid_001",
+                rid,
                 trigger_text="Simulated Button: I'm Following",
                 dry_run_follows=follows,
             )
             self._json(200, res)
             return
 
-        self._json(404, {"error": "Not Found"})
+        if path.startswith("/api/rules/") and path.count("/") == 3:
+            rid_str = path.rsplit("/", 1)[-1]
+            if rid_str.isdigit():
+                db.delete_rule(int(rid_str))
+                self._json(200, {"ok": True})
+                return
 
-    def do_PATCH(self):
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
-        if path.startswith("/api/rules/"):
-            if not self._require_auth():
-                return
-            try:
-                rid = int(path.split("/")[-1])
-            except ValueError:
-                self._json(400, {"error": "Invalid rule ID"})
-                return
-            data = self._parse_json_dict(self._read_body())
-            if data is None:
-                return
-            updates = {}
-            for col in ("keyword", "media_id", "media_label", "media_thumb", "media_permalink", "dm_text", "public_reply", "require_follow", "follow_prompt", "enabled"):
-                if col not in data:
-                    continue
-                if col in ("enabled", "require_follow"):
-                    try:
-                        updates[col] = 1 if int(data[col]) else 0
-                    except (TypeError, ValueError):
-                        self._json(400, {"error": f"Invalid integer for {col}"})
-                        return
-                else:
-                    val = str(data[col]).strip()
-                    if col in ("keyword", "media_id", "dm_text") and not val:
-                        self._json(400, {"error": f"{col} cannot be empty"})
-                        return
-                    updates[col] = val
-            if not updates:
-                self._json(400, {"error": "No fields to update"})
-                return
-            if not db.update_rule(rid, updates):
-                self._json(404, {"error": "Rule not found"})
-                return
-            self._json(200, {"ok": True})
-            return
-        self._json(404, {"error": "Not Found"})
+        self._json(404, {"error": "Not found"})
 
+    # ------------------------------------------------------------------
+    # DELETE ROUTES
+    # ------------------------------------------------------------------
     def do_DELETE(self):
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
-        if path.startswith("/api/rules/"):
-            if not self._require_auth():
+        path = urllib.parse.urlparse(self.path).path
+
+        if path.startswith("/api/mobile/rules/"):
+            u = self._require_mobile_user()
+            if not u:
                 return
-            try:
-                rid = int(path.split("/")[-1])
-            except ValueError:
-                self._json(400, {"error": "Invalid rule ID"})
+            rid_str = path.rsplit("/", 1)[-1]
+            if not rid_str.isdigit():
+                self._json(400, {"error": "Invalid rule id"})
                 return
-            if not db.delete_rule(rid):
+            deleted = db.delete_rule(int(rid_str), user_id=int(u["id"]))
+            if not deleted:
                 self._json(404, {"error": "Rule not found"})
                 return
             self._json(200, {"ok": True})
             return
-        self._json(404, {"error": "Not Found"})
+
+        if not self._check_admin_pin():
+            return
+        if path.startswith("/api/rules/"):
+            rid_str = path.rsplit("/", 1)[-1]
+            if rid_str.isdigit():
+                db.delete_rule(int(rid_str))
+                self._json(200, {"ok": True})
+                return
+        self._json(404, {"error": "Not found"})
 
 
 def main():
     db.init_db()
+    srv = ThreadingHTTPServer((config.HOST, config.PORT), Handler)
+    srv.daemon_threads = True
+
     maint_thread = threading.Thread(target=meta_api.background_maintenance_loop, args=(STOP_EVENT,), daemon=True)
     maint_thread.start()
 
-    server = ThreadingHTTPServer((config.HOST, config.PORT), Handler)
-    server.daemon_threads = True
-
     def _shutdown(signum, _frame):
-        sys.stdout.write(f"[SRKingIGDM] Received signal {signum}, shutting down gracefully...\n")
+        sys.stdout.write(f"[IGDM-v{config.VERSION}] Received signal {signum}; shutting down gracefully...\n")
         sys.stdout.flush()
         STOP_EVENT.set()
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    print(f"[SRKingIGDM] Running v{config.VERSION} on http://{config.HOST}:{config.PORT}/ (DB: {db.DB_PATH})", flush=True)
+    sys.stdout.write(f"[IGDM-v{config.VERSION}] Listening on http://{config.HOST}:{config.PORT} (DB: {config.DB_PATH})\n")
+    sys.stdout.flush()
     try:
-        server.serve_forever()
+        srv.serve_forever()
     finally:
-        STOP_EVENT.set()
-        server.server_close()
-        WEBHOOK_POOL.shutdown(wait=True, cancel_futures=False)
-        db.reset_connection()
+        srv.server_close()
 
 
 if __name__ == "__main__":
